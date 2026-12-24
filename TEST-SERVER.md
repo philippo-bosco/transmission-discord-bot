@@ -190,9 +190,9 @@ tra i comandi dello stesso utente.
    Un lettore deve poter usare solo la guida e l'elenco.
 3. Se desideri abilitare le modifiche, imposta `OPERATOR_USER_IDS` e ricrea il
    container con il comando qui sotto. Prova solo con dati di test.
-4. Per aggiungere usa un info hash pubblico di 40 cifre esadecimali nel campo
-   `url`. Non incollare link privati. Il bot non permette tracker, percorsi o
-   parametri aggiuntivi. Un magnet senza tracker potrebbe non trovare peer.
+4. Per aggiungere usa `/torrents add url:` con un magnet pubblico completo o
+   minimale oppure un info hash di 40 cifre esadecimali. Consulta la prova
+   qui sotto prima di inviare il comando.
 5. Per rimuovere, richiedi il codice con `/torrents remove id:12`, controlla
    il nome e ripeti con `confirm:<codice>` entro 60 secondi. Il codice vale
    per quell'utente e quel torrent. I file vengono sempre conservati.
@@ -205,6 +205,45 @@ docker compose logs --tail=50 bot
 Ricrea il container dopo ogni cambio di credenziali o lista utenti. I controlli
 sul ruolo usano i dati della nuova interazione. Non eseguire più repliche
 con lo stesso token. In caso di timeout, verifica lo stato prima di riprovare.
+
+### Verifica dell'aggiornamento di `/torrents add`
+
+Se hai già installato la versione con il limite di 60 caratteri, scarica o
+ricostruisci l'immagine aggiornata come al punto 5. Ricrea il solo bot con
+`docker compose up -d --no-deps --no-build --force-recreate bot`.
+Un semplice riavvio del vecchio container conserva il vecchio codice.
+Non servono nuove variabili, permessi o credenziali.
+
+1. Controlla `docker compose logs --since=2m bot`. All'avvio il bot sincronizza
+   i comandi sul server configurato e rilegge la definizione da Discord.
+   Cerca `Discord confirmed /torrents add url max_length=6000`. La sola riga
+   `Bot ready` indica la connessione del bot. Il controllo offline `--check`
+   non contatta Discord.
+2. Se leggi `definition missing or out of date` o `Could not verify`, controlla
+   l'immagine in uso, `SERVER_ID`, lo scope `applications.commands` e la
+   connettività a Discord. Dopo la correzione riavvia l'unica istanza del bot.
+   Se il log conferma 6000 ma il client mostra ancora 60, riapri Discord e
+   seleziona il comando dell'applicazione corretta.
+3. Puoi provare il campo senza aggiungere torrent. Incolla il magnet di esempio
+   nel campo `url`, verifica che venga accettato oltre il carattere 60 e annulla
+   con Esc senza inviarlo.
+
+```text
+magnet:?dn=Prova&xt=urn:btih:AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH&tr=udp%3A%2F%2Ftracker.invalid%3A80
+```
+
+Per una prova reale usa da operatore un magnet pubblico di test con un solo
+`xt=urn:btih:` in esadecimale (40 cifre) o Base32 (32 caratteri). Il limite
+è 6000 caratteri. Verifica in Transmission l'info hash e la destinazione
+predefinita. Il bot scarta il nome, i tracker, le sorgenti e gli altri
+parametri, compresa l'eventuale componente v2 di un magnet ibrido. I magnet
+solo v2, gli hash v1 duplicati, gli URL HTTP(S) e i percorsi locali vengono
+rifiutati. Se mancano fonti di peer, il recupero dei metadati può fermarsi.
+
+**Discord riceve il testo integrale prima del filtraggio.** Evita di inviare
+passkey e link privati. Usa il solo hash esadecimale se il magnet contiene
+dati riservati. La [politica sui tracker](README.md#tracker-policy) descrive
+i rischi di privacy e di richieste verso servizi interni.
 
 ## 7. Arresto
 

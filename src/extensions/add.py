@@ -1,26 +1,61 @@
-from interactions import Embed, Extension, OptionType, slash_option
+from interactions import CommandType, Embed, Extension, OptionType, listen, slash_option
 
 from utils.bot import PrivateContext
-from utils.rpc import HASH, MAGNET_PREFIX
+from utils.logging import logger
+from utils.magnet import MAX_URL_LENGTH, normalize_magnet
 from utils.torrent_utils import run_rpc, torrent_command, warning
 
 
 class Add(Extension):
-    @torrent_command("add", "Add a torrent by its public v1 info hash.")
+    @listen()
+    async def on_startup(self):
+        # Startup runs once after interactions.py syncs the configured guild.
+        # Read back Discord's definition even when it skipped the update.
+        scope = self.bot.debug_scope
+        if not scope:
+            return
+        try:
+            commands = await self.bot.get_remote_commands(scope)
+        except Exception:  # noqa: BLE001 - never log Discord response details
+            logger.warning("Could not verify /torrents add registration on Discord")
+            return
+        verified = any(
+            option.get("name") == "url"
+            and option.get("type") == OptionType.STRING
+            and option.get("required") is True
+            and option.get("max_length") == MAX_URL_LENGTH
+            for command in commands
+            if command.get("type") == CommandType.CHAT_INPUT
+            and command.get("name") == "torrents"
+            for sub in command.get("options", [])
+            if sub.get("type") == OptionType.SUB_COMMAND and sub.get("name") == "add"
+            for option in sub.get("options", [])
+        )
+        if verified:
+            logger.info(
+                "Discord confirmed /torrents add url max_length=%d", MAX_URL_LENGTH
+            )
+        else:
+            logger.error("Discord /torrents add definition missing or out of date")
+
+    @torrent_command("add", "Add a public torrent from a magnet link or v1 info hash.")
     @slash_option(
         name="url",
-        description="40 hex digits or a magnet containing only xt=urn:btih:<hash>",
+        description=(
+            f"Public magnet (v1 hex/Base32, max {MAX_URL_LENGTH}) or 40 hex digits. "
+            "Trackers ignored. Never paste passkeys."
+        ),
         opt_type=OptionType.STRING,
         required=True,
-        max_length=60,
+        max_length=MAX_URL_LENGTH,
     )
     async def add(self, ctx: PrivateContext, url: str):
-        info_hash = url.removeprefix(MAGNET_PREFIX) if isinstance(url, str) else ""
-        if not HASH.fullmatch(info_hash):
+        magnet = normalize_magnet(url)
+        if magnet is None:
             return warning(
-                "Use a 40-digit hex info hash without URLs, trackers or parameters."
+                "Use 40 hex digits or a magnet with one v1 btih (40 hex or 32 Base32 characters). "
+                f"Maximum {MAX_URL_LENGTH} characters."
             )
-        magnet = MAGNET_PREFIX + info_hash.lower()
 
         def add_torrent(client):
             torrent = client.add_torrent(magnet)

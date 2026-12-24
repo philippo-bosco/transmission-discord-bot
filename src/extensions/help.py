@@ -13,7 +13,10 @@ class Help(Extension):
         }
         if ctx.author_id in ctx.client.settings.operators:
             commands.update(
-                add="Enter a 40-character public v1 info hash in url. No trackers or paths.",
+                add=(
+                    "Paste a public magnet (v1 hex or Base32) or 40 hex digits in url. "
+                    "Only the v1 hash reaches Transmission. Never paste private tracker links."
+                ),
                 pause="Stop one torrent by ID.",
                 resume="Resume one stopped torrent by ID.",
                 remove="Request a private confirmation code. Files are always kept.",

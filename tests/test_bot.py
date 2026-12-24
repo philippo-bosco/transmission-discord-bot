@@ -6,6 +6,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,6 +14,7 @@ from typing import TypedDict
 from unittest.mock import AsyncMock, Mock, patch
 
 from interactions import SlashCommand, Snowflake
+from interactions.api.events import RawGatewayEvent
 from interactions.models.internal.application_commands import (
     application_commands_to_dict,
 )
@@ -228,6 +230,12 @@ class TransportTests(unittest.TestCase):
             ("remove", "torrent-remove", {"ids": [HASH], "delete-local-data": True}),
             ("remove", "torrent-remove", {"ids": [12], "delete-local-data": False}),
             ("add", "torrent-add", {"filename": "https://example.org"}),
+            ("add", "torrent-add", {"filename": "magnet:?xt=urn:btih:" + "VK" * 16}),
+            (
+                "add",
+                "torrent-add",
+                {"filename": f"magnet:?xt=urn:btih:{HASH}&tr=https://tracker.invalid"},
+            ),
             (
                 "add",
                 "torrent-add",
@@ -322,6 +330,81 @@ class InvalidContext(TypedDict, total=False):
     channel: int
 
 
+class CommandSyncTests(unittest.IsolatedAsyncioTestCase):
+    async def test_startup_upgrades_an_existing_guild_command_and_reads_it_back(self):
+        bot = TorrentBot(SETTINGS)
+        bot._gather_callbacks()
+        (remote,) = application_commands_to_dict(bot.interactions_by_scope, bot)[GUILD]
+        remote = deepcopy(remote)
+        remote.update(
+            id="111", type=1, guild_id=str(GUILD), default_member_permissions="0"
+        )
+        # Isolate the length change so a changed description cannot mask a sync bug.
+        add = next(sub for sub in remote["options"] if sub["name"] == "add")
+        add["options"][0]["max_length"] = 60
+        read_back = asyncio.Event()
+        writes = []
+
+        async def discord(route, **kwargs):
+            self.assertEqual(
+                route.resolved_path, f"/applications/9/guilds/{GUILD}/commands"
+            )
+            if route.method == "PUT":
+                (command,) = kwargs["payload"]
+                writes.append(command)
+                remote.update(command)
+            else:
+                self.assertEqual(route.method, "GET")
+                if writes:
+                    read_back.set()
+            return [deepcopy(remote)]
+
+        with (
+            patch.object(bot, "_app", SimpleNamespace(id=9)),
+            patch.object(bot, "_user", Mock(guilds=[SimpleNamespace(id=GUILD)])),
+            patch.object(bot.http, "request", side_effect=discord),
+            self.assertLogs("transmission-discord-bot", level="INFO") as logs,
+        ):
+            (ready,) = bot.listeners["websocket_ready"]
+            await ready(RawGatewayEvent(data={"guilds": [{"id": str(GUILD)}]}))
+            await asyncio.wait_for(read_back.wait(), timeout=2)
+
+        (updated,) = writes
+        self.assertEqual(updated["default_member_permissions"], "0")
+        add = next(sub for sub in updated["options"] if sub["name"] == "add")
+        (url,) = add["options"]
+        self.assertEqual(url["name"], "url")
+        self.assertEqual(url["type"], 3)
+        self.assertTrue(url["required"])
+        self.assertEqual(url["max_length"], 6000)
+        self.assertIn("magnet", add["description"])
+        self.assertIn("Base32", url["description"])
+        self.assertIn(
+            "Discord confirmed /torrents add url max_length=6000", str(logs.output)
+        )
+
+    async def test_startup_does_not_confirm_stale_or_unavailable_metadata(self):
+        bot = TorrentBot(SETTINGS)
+        (startup,) = bot.listeners["startup"]
+        (old,) = application_commands_to_dict(bot.interactions_by_scope, bot)[GUILD]
+        old = deepcopy(old)
+        old["type"] = 1
+        add = next(sub for sub in old["options"] if sub["name"] == "add")
+        add["options"][0]["max_length"] = 60
+        with (
+            patch.object(
+                bot, "get_remote_commands", side_effect=[[old], OSError("private")]
+            ),
+            self.assertLogs("transmission-discord-bot", level="INFO") as logs,
+        ):
+            await startup()
+            await startup()
+        self.assertIn("out of date", str(logs.output))
+        self.assertIn("Could not verify", str(logs.output))
+        self.assertNotIn("confirmed", str(logs.output))
+        self.assertNotIn("private", str(logs.output))
+
+
 class CommandTests(unittest.IsolatedAsyncioTestCase):
     @classmethod
     def setUpClass(cls):
@@ -363,6 +446,16 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         )
 
     def context(self, name, actor=4, roles=None, bot=False, **options):
+        subcommand = {"name": name, "type": 1}
+        if options:
+            subcommand["options"] = [
+                {
+                    "name": key,
+                    "type": 3 if isinstance(value, str) else 4,
+                    "value": value,
+                }
+                for key, value in options.items()
+            ]
         payload = {
             "application_id": "9",
             "id": "111111111111111111",
@@ -374,7 +467,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             "data": {
                 "name": "torrents",
                 "id": "888888888888888888",
-                "options": [{"name": name, "type": 1}],
+                "options": [subcommand],
             },
             "member": {
                 "user": {
@@ -388,9 +481,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
                 "permissions": "0",
             },
         }
-        ctx = PrivateContext.from_dict(self.bot, payload)
-        ctx.kwargs = options
-        return ctx
+        return PrivateContext.from_dict(self.bot, payload)
 
     async def invoke(
         self,
@@ -485,19 +576,74 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_add_only_canonical_magnet(self):
         magnet = f"magnet:?xt=urn:btih:{HASH}"
-        for url in (HASH, magnet):
-            await self.invoke("add", url=url)
-            self.assertEqual(self.calls[-1], ("torrent-add", {"filename": magnet}))
+        full = (
+            "magnet:?dn=test-value&tr=udp://tracker.invalid:80/announce"
+            f"&xt=urn%3Abtih%3A{'vk' * 16}"
+            "&tr=https%3A%2F%2Ftracker.invalid%2Fprivate-key&x.pe=10.0.0.1:80"
+            "&ws=http://127.0.0.1/&as=file:///tmp/test&xs=http://192.168.1.1"
+            "&download-dir=/tmp&other=ignored"
+        )
+        answers = [(None, None, None, None, (SETTINGS.host, SETTINGS.port))]
+        for url in (HASH, HASH.upper(), magnet, full):
+            self.calls.clear()
+            with (
+                self.subTest(url=url),
+                self.assertNoLogs("transmission-discord-bot"),
+                patch("socket.getaddrinfo", return_value=answers) as lookup,
+            ):
+                result = await self.invoke("add", url=url)
+                self.assertEqual(
+                    [call.args[0] for call in lookup.call_args_list], [SETTINGS.host]
+                )
+                self.assertEqual(
+                    self.calls,
+                    [("session-get", {}), ("torrent-add", {"filename": magnet})],
+                )
+                self.assertNotIn("private-key", str(result))
+                self.assertNotIn("test-value", str(result))
+                self.assertNotIn(HASH, str(result))
+
+    async def test_add_length_limit_is_enforced_before_rpc(self):
+        magnet = f"magnet:?xt=urn:btih:{HASH}"
+        link = (magnet + "&tr=udp://tracker.invalid:80/announce" * 150 + "&dn=").ljust(
+            6000, "x"
+        )
+        self.assertEqual(len(link), 6000)
+        await self.invoke("add", url=link)
+        self.assertEqual(self.calls[-1], ("torrent-add", {"filename": magnet}))
+        self.post.reset_mock()
+        result = await self.invoke("add", url=link + "x")
+        self.assertIn("6000", result["title"])
+        self.post.assert_not_called()
+
+    async def test_add_does_not_echo_input_on_failure(self):
+        self.post.side_effect = ReadTimeoutError(Mock(), None, "private-key")
+        with self.assertLogs("transmission-discord-bot", level="ERROR") as logs:
+            response = await self.invoke(
+                "add",
+                url=f"magnet:?xt=urn:btih:{HASH}&tr=https://tracker.invalid/private-key",
+            )
+        self.assertIn("timed out", response["title"])
+        self.assertNotIn("private-key", str(logs.output) + str(response))
+        self.assertNotIn(HASH, str(logs.output) + str(response))
 
     async def test_invalid_options(self):
         for url in (
             "file:///test",
+            "/tmp/example.torrent",
+            r"C:\test.torrent",
+            "http://example.org",
             "https://example.org",
             HASH + "&tr=abc",
             "x" * 40,
             HASH + "\n",
+            "magnet:?dn=name&tr=https://tracker.invalid",
+            f"magnet:?xt=urn:btih:{HASH}&xt=urn:btih:{'b' * 40}",
+            f"magnet:?xt=urn:btih:{HASH}&dn=%00",
         ):
-            await self.invoke("add", url=url)
+            result = await self.invoke("add", url=url)
+            self.assertIn("Use 40 hex digits", result["title"])
+            self.assertNotIn(url, str(result))
         await self.invoke("add", url=HASH, destination="/tmp")
         await self.invoke("remove", id=12, delete_data=True, confirm="DELETE")
         for value in (True, 0, -1, "all", 2**31):

@@ -10,8 +10,11 @@
 - Correct progress and status displays, paginate torrent lists and validate IDs.
 - Require a guild, channel, role and user allowlist. Separate operators from
   readers, cap concurrency and send ephemeral replies without mentions.
-- Limit additions to bare v1 info hashes or equivalent tracker-free magnets.
-  Bind removal to a one-time confirmation and always keep downloaded files.
+- Accept full and minimal magnets up to 6000 characters in `/torrents add`,
+  including Base32 v1 topics and hybrid links. Keep support for bare hex hashes.
+  Forward only a normalized v1 magnet without trackers or other parameters.
+- Verify the registered Discord option length after guild sync at startup.
+- Bind removal to a one-time confirmation and always keep downloaded files.
 - Use authenticated HTTP on trusted private networks by default. Support
   optional verified HTTPS with a custom CA and no protocol fallback.
 - Keep credentials in owner-only files, validate RPC requests and reject

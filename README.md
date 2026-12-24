@@ -66,7 +66,7 @@ private tracker URLs, passwords or sensitive torrent names to Discord.
 | --- | --- | --- |
 | `/torrents help` | Reader | Show the caller's available commands |
 | `/torrents list [page]` | Reader | Ten torrents per page with sanitized names, state and progress |
-| `/torrents add url:<hash>` | Operator | Accept a public 40-digit v1 hex hash or its bare magnet form. Use the Transmission default destination |
+| `/torrents add url:<magnet-or-hash>` | Operator | Add a public magnet or v1 hex hash to the default Transmission destination |
 | `/torrents pause id:<id>` | Operator | Stop a single torrent |
 | `/torrents resume id:<id>` | Operator | Start a stopped torrent |
 | `/torrents remove id:<id>` | Operator | Request a private confirmation code |
@@ -74,8 +74,45 @@ private tracker URLs, passwords or sensitive torrent names to Discord.
 
 A removal code expires after 60 seconds and is bound to the user, torrent ID and
 info hash. A new request replaces the prior code. A confirmation attempt consumes
-it. Restarting clears all pending codes. The bot rejects arbitrary HTTP URLs,
-extra magnet parameters, download path overrides and data deletion.
+it. Restarting clears all pending codes. The bot rejects download path overrides
+and data deletion.
+
+### Adding a torrent
+
+Paste a public magnet link or a 40-digit hexadecimal info hash into `url`.
+The bot enforces the [Discord string option limit](https://docs.discord.com/developers/interactions/application-commands#application-command-object-application-command-option-structure)
+of 6000 characters before parsing. A magnet must contain one `xt=urn:btih:…`
+with 40 hexadecimal digits or 32 Base32 characters. Both formats are
+case-insensitive. A [hybrid v1/v2 magnet](https://www.bittorrent.org/beps/bep_0009.html)
+can also contain a v2 topic. The bot uses only v1. It rejects v2-only links,
+duplicate v1 topics, malformed encodings, standalone HTTP(S) URLs and file paths.
+
+These illustrative inputs produce the same RPC request.
+
+```text
+0123456789abcdef0123456789abcdef01234567
+magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567
+magnet:?dn=Example&xt=urn:btih:AERUKZ4JVPG66AJDIVTYTK6N54ASGRLH&tr=udp%3A%2F%2Ftracker.invalid%3A80
+```
+
+Only `magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567`
+reaches Transmission. The RPC guard independently rejects extra parameters.
+The bot never resolves or fetches URLs in the pasted text. **Discord receives
+the original input before the bot can filter it.** If the link contains a
+private tracker passkey or other sensitive metadata, submit the hex hash alone.
+
+### Tracker policy
+
+The bot discards all supplied trackers (`tr`), display names (`dn`), web seeds
+(`ws`), alternate sources (`as`, `xs`), peer addresses (`x.pe`) and other
+parameters. This includes public trackers. A tracker hostname can resolve
+differently inside Transmission's network, potentially directing requests at
+internal services ([SSRF](https://cheatsheetseries.owasp.org/cheatsheets/Server_Side_Request_Forgery_Prevention_Cheat_Sheet.html)).
+Even a public tracker sees the connecting IP and receives the
+[info hash and peer ID](https://www.bittorrent.org/beps/bep_0003.html#trackers).
+Configure any trusted trackers and outbound network restrictions directly on
+the Transmission side. Without peer discovery such as DHT or a suitable
+tracker, metadata retrieval can stall.
 
 ## Deployment and trust boundaries
 
@@ -174,6 +211,11 @@ The first two application checks run offline. The last reads the RPC session
 and verifies the torrent list without reading the Discord token or printing data.
 The image includes all locked runtime dependencies. No startup package installation
 is needed. See [TEST-SERVER.md](TEST-SERVER.md) before switching the live bot.
+
+When upgrading, pull or rebuild the image and recreate the bot. At startup it
+syncs guild commands and reads back the registered `url` option from Discord.
+Look for `Discord confirmed /torrents add url max_length=6000` in the logs.
+The offline `--check` command cannot confirm remote registration.
 
 For source development use Python 3.12 and Poetry 2.5.1. The source defaults to
 the project's `secrets/` directory and the invoking user's UID. Do not copy
