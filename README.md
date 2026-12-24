@@ -1,249 +1,215 @@
-<!-- LOGO -->
-<div align="center">
-  <img align="center" src=".github/media/bot-logo.png?raw=true" alt="Bot Logo" width="200">
-</div>
+# Transmission Discord Bot 1.0.3
 
-<h1 align="center">Transmission Discord Bot</h1>
+A self-hosted Discord application for one guild, one channel and one Transmission instance.
+This [fork](https://github.com/philippo-bosco/transmission-discord-bot) is based on
+[Iolar Demartini Junior's original project](https://github.com/demartini/transmission-discord-bot).
 
-<!-- SHIELDS -->
-<div align="center">
+**[Guida italiana di migrazione, configurazione e verifica sul server](TEST-SERVER.md)**
 
-[![Contributors][contributors-shield]][contributors-url]
-[![Forks][forks-shield]][forks-url]
-[![Stargazers][stars-shield]][stars-url]
-[![Issues][issues-shield]][issues-url]
-[![License][license-shield]][license-url]
+## Quick start with a Docker Hub image
 
-</div>
+The image targets Linux amd64 and arm64. The bot needs a running Transmission
+instance with RPC authentication and a Discord application. No VPN or reverse
+proxy is required on a trusted local network.
 
-<!-- TABLE OF CONTENTS -->
+1. Copy `compose.yaml` and `.env.sample` into a new directory. Copy `.env.sample`
+   to `.env` and set `BOT_IMAGE` to a published Docker Hub image such as
+   `<namespace>/transmission-discord-bot:<version>`. Replace both placeholders.
+2. Set the guild, channel, role and user IDs below. Leave operators empty for
+   the initial read-only test. Create the three secret files described below.
+3. Set `TRANSMISSION_HOST` to a reachable service name or private IPv4 address.
+   For separate Compose projects, see the shared network example below.
+4. Pull the image and run the checks. Stop any previous bot using the same
+   Discord token before the `up` step.
 
-## Table of Contents <!-- omit in toc -->
+```sh
+docker compose config --quiet
+docker compose pull bot
+docker compose run --rm --no-deps bot --check-config
+docker compose run --rm --no-deps bot --check-transmission
+docker compose up -d --no-build bot
+docker compose logs --tail=50 bot
+```
 
-- [About](#about)
-- [Features](#features)
-  - [Commands](#commands)
-- [Usage](#usage)
-  - [Docker Compose (Recommended)](#docker-compose-recommended)
-  - [Docker CLI](#docker-cli)
-  - [Source](#source)
-- [Parameters](#parameters)
-- [Environment variables from files (Docker secrets)](#environment-variables-from-files-docker-secrets)
-- [Contributing](#contributing)
-- [Changelog](#changelog)
-- [License](#license)
+## Access model
 
-<!-- ABOUT -->
+Use a dedicated Discord application with public installation disabled, a private
+channel, a dedicated role and an explicit list of individual Discord IDs. Use
+guild installation with the `bot` and `applications.commands` scopes. Give the
+bot only the channel permissions needed to view the channel, send messages and
+embed links. It uses only the Guilds intent.
 
-## About
+The guild command is registered with [default member permissions set to zero](https://docs.discord.com/developers/interactions/application-commands#permissions).
+In the server's integration settings, explicitly allow the dedicated role to
+use `/torrents` in the selected channel. Check inherited permissions on the
+channel. Discord administrators can still see commands. The bot applies its
+own checks to administrators as well.
 
-The Transmission Discord Bot is a Python-based Discord bot built with the [interactions.py][interactions-url] framework. It seamlessly integrates with your Transmission BitTorrent client, empowering you to manage your downloads directly through Discord using intuitive slash commands. This user-friendly bot simplifies your torrent management experience, allowing you to effortlessly `add`, `remove`, `list`, `pause`, and `resume` torrents without ever leaving your favorite Discord server.
+| Setting in `.env` | Required value |
+| --- | --- |
+| `SERVER_ID` | Guild ID |
+| `ALLOWED_CHANNEL_ID` | Exact channel ID. Threads and DMs are excluded |
+| `ALLOWED_ROLE_ID` | Dedicated role ID other than @everyone |
+| `ALLOWED_USER_IDS` | Comma-separated user IDs, at most 128 |
+| `OPERATOR_USER_IDS` | Optional subset of the previous list. Empty enables read-only mode |
+| `TRANSMISSION_HOST` | Private hostname or IPv4 address. Compose defaults to `transmission` |
+| `TRANSMISSION_PROTOCOL` | `http` for a trusted private network, `https` for verified TLS |
+| `TRANSMISSION_PORT` | Optional override. Leave empty for 9091 over HTTP or 443 over HTTPS |
 
-<p align="right">(<a href="#top">back to top</a>)</p>
+All checks must pass. The member and role come from the current Discord interaction.
+Replies are [ephemeral](https://docs.discord.com/developers/interactions/receiving-and-responding)
+from the initial acknowledgement. Mentions are disabled. Discord processes command
+inputs and responses, and recipients can copy them. Avoid submitting secrets,
+private tracker URLs, passwords or sensitive torrent names to Discord.
 
-<!-- FEATURES -->
+| Command | Access | Effect |
+| --- | --- | --- |
+| `/torrents help` | Reader | Show the caller's available commands |
+| `/torrents list [page]` | Reader | Ten torrents per page with sanitized names, state and progress |
+| `/torrents add url:<hash>` | Operator | Accept a public 40-digit v1 hex hash or its bare magnet form. Use the Transmission default destination |
+| `/torrents pause id:<id>` | Operator | Stop a single torrent |
+| `/torrents resume id:<id>` | Operator | Start a stopped torrent |
+| `/torrents remove id:<id>` | Operator | Request a private confirmation code |
+| `/torrents remove id:<id> confirm:<code>` | Operator | Remove that torrent and keep its files |
 
-## Features
+A removal code expires after 60 seconds and is bound to the user, torrent ID and
+info hash. A new request replaces the prior code. A confirmation attempt consumes
+it. Restarting clears all pending codes. The bot rejects arbitrary HTTP URLs,
+extra magnet parameters, download path overrides and data deletion.
 
-- **Torrent Management Made Easy:** Interact with your Transmission BitTorrent client directly from Discord.
-- **Intuitive Slash Commands:** Execute commands with the simple and familiar `/torrents` syntax.
-- **Comprehensive Actions:**
-  - **Add:**  Add torrents by URL or magnet link, optionally specifying download directory.
-  - **List:**  View a list of active torrents with progress information.
-  - **Pause:** Pause active torrents.
-  - **Resume:** Resume paused torrents.
-  - **Remove:** Remove torrents and optionally delete downloaded data.
-- **Informative Embeds:** All bot responses are presented in visually appealing embeds for clarity and organization.
-- **Error Handling:** Robust error handling ensures a smooth user experience and provides helpful feedback in case of issues.
-- **Logging:** Detailed logging helps with troubleshooting and bot maintenance.
-- **Help Command:**  A dedicated `/torrents help` command provides clear instructions on how to use all bot functionalities.
+## Deployment and trust boundaries
 
-**For full documentation and examples, please refer to the [Documentation][documentation-url].**
+Use the supplied `compose.yaml` on Linux with Docker Compose v2 and BuildKit.
+The [server guide](TEST-SERVER.md) covers the exact steps, file permissions and
+private CA configuration. The three [Compose secrets](https://docs.docker.com/compose/how-tos/use-secrets/)
+are `secrets/discord_token`, `secrets/transmission_username` and
+`secrets/transmission_password`. Keep one value per file. On Linux they must
+belong to the runtime UID (10001 in Compose), with mode 0400. Use a secret
+directory accessible only to the deployer. Docker administrators and privileged
+host users remain trusted. Protect backups and rotate any credentials previously
+present in logs, version control or shared configuration.
 
-<!-- COMMANDS -->
+On Linux with a standard Docker Engine installation, prepare the files in a
+new directory. Store one raw value per file without quotes.
 
-### Commands
+```sh
+umask 077
+mkdir -m 700 secrets
+nano secrets/discord_token
+nano secrets/transmission_username
+nano secrets/transmission_password
+chmod 400 secrets/discord_token secrets/transmission_username secrets/transmission_password
+sudo chown 10001:10001 secrets/discord_token secrets/transmission_username secrets/transmission_password
+```
 
-| **Command**                                        | **Description**   |
-| -------------------------------------------------- | ----------------- |
-| `/torrents add <url> [destination:<download_dir>]` | Add a torrent.    |
-| `/torrents list`                                   | List torrents.    |
-| `/torrents pause <id>`                             | Pause a torrent.  |
-| `/torrents remove <id>`                            | Remove a torrent. |
-| `/torrents resume <id>`                            | Resume a torrent. |
-| `/torrents help`                                   | Get help.         |
+### Private networking and optional TLS
 
-<p align="right">(<a href="#top">back to top</a>)</p>
-
-<!-- USAGE -->
-
-## Usage
-
-To help you get started creating a container from this image you can either use docker-compose or the docker cli.
-
-<!-- DOCKER-COMPOSE -->
-
-### Docker Compose (Recommended)
+For service discovery, connect the bot and the RPC service to a common
+[Docker network](https://docs.docker.com/compose/how-tos/networking/). In separate
+Compose projects, create a `compose.override.yaml` alongside the bot's Compose
+file and replace the example network name with an existing trusted network.
 
 ```yaml
----
+networks:
+  default:
+    external: true
+    name: your_existing_network
+```
+
+Use the other service's network name, since `localhost` points to the bot
+container itself. If Transmission shares another service's network namespace,
+use that service's name. You can avoid publishing the RPC port on the host.
+HTTP sends the RPC credentials and payload in cleartext. Only use it on a
+trusted isolated network. For TLS, set the following values in the bot service
+and use a certificate valid for the configured name.
+
+```yaml
 services:
-  transmission-discord-bot:
-    container_name: transmission-discord-bot
-    image: demartini/transmission-discord-bot:latest
-    restart: unless-stopped
+  bot:
     environment:
-      DISCORD_TOKEN: XXXXXXXXXX
-      SERVER_ID: XXXXXXXXXX
-      TRANSMISSION_HOST: localhost
-      TRANSMISSION_PORT: 9091
-      TRANSMISSION_USERNAME: admin
-      TRANSMISSION_PASSWORD: password
-    volumes:
-      - ./logs:/app/logs
+      TRANSMISSION_PROTOCOL: https
+      TRANSMISSION_HOST: rpc.example.internal
+      TRANSMISSION_PORT: "443"
 ```
 
-<!-- DOCKER CLI -->
+The client uses the system trust store or an optional mounted CA at
+`TRANSMISSION_CA_FILE`. A TLS failure stops the request. The bot never starts
+an HTTP or HTTPS server. Discord continues to use encrypted connections.
 
-### Docker CLI
+The bot runs without published ports, inbound services, host networking, writable
+host volumes, Docker capabilities or a Docker socket. Compose limits memory, CPU,
+processes, file descriptors and logs. The bot uses outbound Discord HTTPS/WSS, DNS
+and a private RPC endpoint at `/transmission/rpc`. Only private RFC 1918 IPv4 and loopback addresses
+are accepted. The selected address is pinned per operation. Redirects, compressed
+RPC responses and responses over 4 MiB are rejected. The bot checks RPC methods
+and arguments before sending, including the read-only probe.
 
-```bash
-docker run -d \
-  --name=transmission-discord-bot \
-  -e DISCORD_TOKEN= \
-  -e SERVER_ID= \
-  -e TRANSMISSION_HOST= \
-  -e TRANSMISSION_PORT= \
-  -e TRANSMISSION_USERNAME= \
-  -e TRANSMISSION_PASSWORD= \
-  -v /path/to/logs:/app/logs \
-  --restart unless-stopped \
-  demartini/transmission-discord-bot:latest
-```
-<!-- SOURCE -->
+Compose does not install an outbound firewall. Enforce egress rules on the host
+or gateway and keep the RPC endpoint inaccessible from public networks. Protect
+the path between any TLS proxy and Transmission. Transmission itself can contact
+peers and trackers. Its network, storage permissions, download quota and access
+controls are separate from the bot. Everyone allowed to list torrents can see
+the same library. Use a dedicated Transmission instance for isolation.
 
-### Source
+Run one replica. Admission limits and confirmation state are local to the process.
+Each user may start one command every five seconds, up to 20 accepted commands
+per minute across the instance. At most two reads or one exclusive mutation
+can run. Excess operations are rejected immediately. Check state after any
+timeout before retrying.
 
-1. **Clone the Repository:**
+## Local checks and development
 
-   ```bash
-   git clone https://github.com/demartini/transmission-discord-bot
-   ```
+For local builds use the local image tag in `.env.sample` and run the following
+from the project root after preparing the configuration and secrets.
 
-2. **Install Dependencies:**
-
-   - **Option 1: Using Poetry (Recommended):**
-
-      ```bash
-      cd transmission-discord-bot
-      poetry install
-      ```
-
-   - **Option 2: Without Poetry:**
-
-      ```bash
-      cd transmission-discord-bot
-      python -m venv venv  # Create a virtual environment (optional but recommended)
-      source venv/bin/activate  # Activate virtual env (Linux/macOS) or venv\Scripts\activate (Windows)
-      pip install -r requirements.txt
-      ```
-
-3. **Create a `.env` File:**
-
-   - Copy the provided `.env.example` file and rename it to `.env`.
-   - Fill in the required values in the `.env` file, including your Discord bot token and Transmission server details.
-
-4. **Start the Bot:**
-
-   - **If using Poetry:**
-
-      ```bash
-      poetry shell  # Optional: Activate the virtual environment (if not already active)
-      poetry run python src/main.py
-      ```
-
-   - **Without Poetry:**
-
-      ```bash
-      python src/main.py
-      ```
-
-<p align="right">(<a href="#top">back to top</a>)</p>
-
-<!-- PARAMETERS -->
-
-## Parameters
-
-Containers are configured using parameters passed at runtime (such as those above).
-
-|         Parameter          | Function                                                                   |
-| :------------------------: | -------------------------------------------------------------------------- |
-|     `-e DISCORD_TOKEN`     | Your Discord bot's token from the Developer Portal.                        |
-|       `-e SERVER_ID`       | The Discord server ID where the bot should operate.                        |
-|   `-e TRANSMISSION_HOST`   | The hostname or IP address of your Transmission server. (e.g., localhost). |
-|   `-e TRANSMISSION_PORT`   | The port used by Transmission's RPC interface. (e.g., 9091).               |
-| `-e TRANSMISSION_USERNAME` | Your Transmission username if required.                                    |
-| `-e TRANSMISSION_PASSWORD` | Your Transmission password if required.                                    |
-|       `-v /app/logs`       | Logs directory in the container.                                           |
-
-<p align="right">(<a href="#top">back to top</a>)</p>
-
-<!-- ENVIRONMENT -->
-
-## Environment variables from files (Docker secrets)
-
-You can set any environment variable from a file by using a special prepend `FILE__`.
-
-As an example:
-
-```bash
--e FILE__MYVAR=/run/secrets/mysecretvariable
+```sh
+docker compose config --quiet
+docker compose build --pull bot
+docker compose run --rm --no-deps bot --check
+docker compose run --rm --no-deps bot --check-config
+docker compose run --rm --no-deps bot --check-transmission
 ```
 
-Will set the environment variable `MYVAR` based on the contents of the `/run/secrets/mysecretvariable` file.
+The first two application checks run offline. The last reads the RPC session
+and verifies the torrent list without reading the Discord token or printing data.
+The image includes all locked runtime dependencies. No startup package installation
+is needed. See [TEST-SERVER.md](TEST-SERVER.md) before switching the live bot.
 
-<p align="right">(<a href="#top">back to top</a>)</p>
+For source development use Python 3.12 and Poetry 2.5.1. The source defaults to
+the project's `secrets/` directory and the invoking user's UID. Do not copy
+production credentials to a development machine.
 
-<!-- CONTRIBUTING -->
+```sh
+poetry sync
+poetry check --lock --strict
+poetry run python -m compileall -q src tests
+poetry run ruff check src tests
+poetry run ruff format --check src tests
+poetry run python -m unittest discover -s tests -v
+poetry run python src/main.py --check
+```
 
-## Contributing
+The application loads only approved commands. New extensions must declare
+their access class in `src/utils/access.py` and allowed outbound operations in
+`src/utils/rpc.py`. The locked client versions matter for the HTTP transport
+hook and Discord permission serialization. Run the tests and a private staging
+check before updating either library.
 
-If you are interested in helping contribute, please take a look at our [contribution guidelines][contributing-url] and open an [issue][issues-url] or [pull request][pull-request-url].
+## Publishing from a fork
 
-<p align="right">(<a href="#top">back to top</a>)</p>
+Create a public `transmission-discord-bot` repository on Docker Hub. Enable
+GitHub Actions in the fork and configure the repository variable
+`DOCKERHUB_NAMESPACE` plus the secrets `DOCKER_USERNAME` and `DOCKER_PASSWORD`
+(a Docker Hub access token with read and write permissions). Never upload
+Discord or Transmission credentials to GitHub. If the namespace is unset,
+the Docker Hub push job is skipped.
 
-<!-- CHANGELOG -->
+Pushes to `codex-test` run checks and publish preview tags `codex-test` and
+`sha-<full-commit-id>` for Linux amd64 and arm64. Preview builds leave
+`latest` unchanged. To publish a stable version, merge the tested workflow
+into the default branch and publish a non-prerelease GitHub release tagged
+`vX.Y.Z` matching `project.version`. This publishes `X.Y.Z` and `latest` on
+Docker Hub. The separate GHCR workflow also runs on published releases.
+Local builds do not publish.
 
-## Changelog
-
-See [CHANGELOG][changelog-url] for a human-readable history of changes.
-
-<p align="right">(<a href="#top">back to top</a>)</p>
-
-<!-- LICENSE -->
-
-## License
-
-Distributed under the MIT License. See [LICENSE][license-url] for more information.
-
-<p align="right">(<a href="#top">back to top</a>)</p>
-
-<!-- MARKDOWN LINKS & IMAGES -->
-
-[changelog-url]: https://github.com/demartini/transmission-discord-bot/blob/main/CHANGELOG.md
-[contributing-url]: https://github.com/demartini/.github/blob/main/CONTRIBUTING.md
-[pull-request-url]: https://github.com/demartini/transmission-discord-bot/pulls
-
-[contributors-shield]: https://img.shields.io/github/contributors/demartini/transmission-discord-bot.svg?style=for-the-badge&color=8bd5ca&labelColor=181926
-[contributors-url]: https://github.com/demartini/transmission-discord-bot/graphs/contributors
-[forks-shield]: https://img.shields.io/github/forks/demartini/transmission-discord-bot.svg?style=for-the-badge&color=8bd5ca&labelColor=181926
-[forks-url]: https://github.com/demartini/transmission-discord-bot/network/members
-[issues-shield]: https://img.shields.io/github/issues/demartini/transmission-discord-bot.svg?style=for-the-badge&color=8bd5ca&labelColor=181926
-[issues-url]: https://github.com/demartini/transmission-discord-bot/issues
-[license-shield]: https://img.shields.io/github/license/demartini/transmission-discord-bot.svg?style=for-the-badge&color=8bd5ca&labelColor=181926
-[license-url]: https://github.com/demartini/transmission-discord-bot/blob/main/LICENSE
-[stars-shield]: https://img.shields.io/github/stars/demartini/transmission-discord-bot.svg?style=for-the-badge&color=8bd5ca&labelColor=181926
-[stars-url]: https://github.com/demartini/transmission-discord-bot/stargazers
-
-[documentation-url]: https://docs.demartini.dev/projects/transmission-discord-bot
-[interactions-url]: https://github.com/interactions-py/interactions.py
+[Changelog](CHANGELOG.md) · [MIT license](LICENSE)

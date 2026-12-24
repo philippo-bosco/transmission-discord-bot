@@ -1,0 +1,47 @@
+name: transmission-discord-bot-local
+services:
+  bot:
+    build: .
+    image: "${BOT_IMAGE:?Set BOT_IMAGE to a published image or local build tag}"
+    restart: unless-stopped
+    init: true
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    pids_limit: 64
+    mem_limit: 256m
+    cpus: 1.0
+    ulimits:
+      core: 0
+      nofile:
+        soft: 256
+        hard: 256
+    logging:
+      driver: local
+      options:
+        max-size: "5m"
+        max-file: "3"
+    environment:
+      SERVER_ID: "${SERVER_ID:?Set SERVER_ID}"
+      ALLOWED_CHANNEL_ID: "${ALLOWED_CHANNEL_ID:?Set ALLOWED_CHANNEL_ID}"
+      ALLOWED_ROLE_ID: "${ALLOWED_ROLE_ID:?Set ALLOWED_ROLE_ID}"
+      ALLOWED_USER_IDS: "${ALLOWED_USER_IDS:?Set ALLOWED_USER_IDS}"
+      OPERATOR_USER_IDS: "${OPERATOR_USER_IDS:-}"
+      TRANSMISSION_HOST: "${TRANSMISSION_HOST:-transmission}"
+      TRANSMISSION_PROTOCOL: "${TRANSMISSION_PROTOCOL:-http}"
+      TRANSMISSION_PORT: "${TRANSMISSION_PORT:-}"
+      BOT_SECRETS_DIR: /run/secrets
+    secrets:
+      - discord_token
+      - transmission_username
+      - transmission_password
+
+secrets:
+  discord_token:
+    file: ./secrets/discord_token
+  transmission_username:
+    file: ./secrets/transmission_username
+  transmission_password:
+    file: ./secrets/transmission_password

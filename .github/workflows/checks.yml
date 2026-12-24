@@ -1,0 +1,35 @@
+name: Check bot and image
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Validate local Compose configuration with sample values
+        run: |
+          printf 'BOT_IMAGE=transmission-discord-bot:ci\nSERVER_ID=1\nALLOWED_CHANNEL_ID=2\nALLOWED_ROLE_ID=3\nALLOWED_USER_IDS=4\nTRANSMISSION_HOST=localhost\n' > .env
+          mkdir secrets
+          for name in discord_token transmission_username transmission_password; do
+            echo placeholder > "secrets/$name"
+            chmod 400 "secrets/$name"
+            sudo chown 10001:10001 "secrets/$name"
+          done
+          docker compose config --quiet
+      - name: Build and run offline checks
+        run: |
+          docker compose build bot
+          docker compose run --rm --no-deps bot --check
+          docker compose run --rm --no-deps bot --check-config
+          docker run --rm --network=none --read-only transmission-discord-bot:ci --check

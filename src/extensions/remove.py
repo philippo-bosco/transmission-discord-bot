@@ -1,84 +1,66 @@
-from interactions import (
-    Embed,
-    Extension,
-    OptionType,
-    SlashContext,
-    slash_command,
-    slash_option,
+import secrets
+import time
+
+from interactions import Embed, Extension, OptionType, slash_option
+
+from utils.access import Confirmation
+from utils.bot import PrivateContext
+from utils.torrent_utils import (
+    find_torrent,
+    run_rpc,
+    safe_name,
+    torrent_command,
+    torrent_id,
+    warning,
 )
-from transmission_rpc import Client, TransmissionError
-from utils.env import get_env
-from utils.logging import logger
 
 
 class Remove(Extension):
-    """Cog for removing torrents."""
-
-    def __init__(self, bot: Client):
-        self.bot = bot
-
-    async def get_transmission_client(ctx: SlashContext) -> Client | None:
-        """Gets the Transmission client, handling potential errors."""
-        try:
-            return Client(
-                host=get_env("TRANSMISSION_HOST"),
-                port=get_env("TRANSMISSION_PORT"),
-                username=get_env("TRANSMISSION_USERNAME"),
-                password=get_env("TRANSMISSION_PASSWORD"),
-            )
-        except TransmissionError as e:
-            logger.error(f"TransmissionError: {e}")
-            await ctx.send(
-                "Error connecting to Transmission. Please check the settings and try again."
-            )
-        except Exception as e:
-            logger.error(f"Unexpected error connecting to Transmission: {e}")
-            await ctx.send(
-                "An unexpected error occurred while connecting to Transmission. Please try again later."
-            )
-        return None  # Indicate failure by returning None
-
-    @slash_command(
-        name="torrents",
-        description="Manage Transmission",
-        scopes=[get_env("SERVER_ID")],
-        sub_cmd_name="remove",
-        sub_cmd_description="Remove torrents.",
-    )
+    @torrent_command("remove", "Request or confirm removal. Files are kept.")
+    @torrent_id()
     @slash_option(
-        name="id",
-        description="The ID of the torrent to remove",
-        opt_type=OptionType.INTEGER,
-        required=True,
+        name="confirm",
+        description="Private one-time confirmation code",
+        opt_type=OptionType.STRING,
+        max_length=12,
     )
-    async def remove(self, ctx: SlashContext, id: int):
-        logger.info("Remove command received.")
+    async def remove(self, ctx: PrivateContext, id: int, confirm: str = ""):
+        actor = ctx.author_id
+        pending = ctx.client.access.pending
+        previous = pending.pop(actor, None)
+        if confirm and (
+            not previous
+            or previous.torrent_id != id
+            or previous.expires <= time.monotonic()
+            or not isinstance(confirm, str)
+            or not confirm.isascii()
+            or not secrets.compare_digest(previous.code, confirm)
+        ):
+            return warning("Confirmation expired or invalid. Nothing removed.")
 
-        tc = await self.get_transmission_client()
+        def remove_torrent(client):
+            torrent = find_torrent(client, id)
+            if not torrent:
+                return warning("Torrent not found")
+            if not confirm:
+                code = secrets.token_hex(6)
+                pending[actor] = Confirmation(
+                    id, torrent.hash_string, code, time.monotonic() + 60
+                )
+                return Embed(
+                    title=f"Remove torrent {id} and keep files?",
+                    description=f"{safe_name(torrent.name)}\nWithin 60 seconds use /torrents remove id:{id} confirm:{code}",
+                    color=0xF1C40F,
+                )
+            if (
+                previous is None
+                or previous.info_hash != torrent.hash_string
+                or previous.expires <= time.monotonic()
+            ):
+                return warning(
+                    "Torrent changed or confirmation expired. Nothing removed."
+                )
+            client.remove_torrent(torrent.hash_string, delete_data=False)
+            return Embed(title=f"Torrent {id} removed. Files kept.", color=0x9B59B6)
 
-        if tc is None:
-            return  # Handle the error (connection failed)
-
-        try:
-            tc.remove_torrent(id, delete_data=True)
-
-            embed = Embed(
-                title=":wastebasket: Torrent Removed",
-                description=f"Torrent with ID {id} removed.",
-                color=0x9B59B6,
-            )
-
-            await ctx.send(embeds=embed)
-
-        except TransmissionError as e:
-            error_message = f":warning: Error removing torrent: {e}"
-            await ctx.send(error_message)
-            logger.error(error_message)
-        except Exception as e:
-            error_message = f"Oops, something went wrong: {e}"
-            await ctx.message.reply(error_message)
-            logger.error(error_message)
-
-
-def setup(bot: Client):
-    Remove(bot)
+        return await run_rpc(ctx, remove_torrent)

@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.0.3 - Unreleased
+
+- Build a self-contained Python 3.12 image with locked runtime dependencies, an
+  explicit virtual environment entry point and offline tests before tagging.
+- Add a local Compose project and read-only Transmission connection check.
+- Upgrade to interactions.py 6 and transmission-rpc 7.0.13. Register commands
+  before login and run blocking RPC calls outside the Discord event loop.
+- Correct progress and status displays, paginate torrent lists and validate IDs.
+- Require a guild, channel, role and user allowlist. Separate operators from
+  readers, cap concurrency and send ephemeral replies without mentions.
+- Limit additions to bare v1 info hashes or equivalent tracker-free magnets.
+  Bind removal to a one-time confirmation and always keep downloaded files.
+- Use authenticated HTTP on trusted private networks by default. Support
+  optional verified HTTPS with a custom CA and no protocol fallback.
+- Keep credentials in owner-only files, validate RPC requests and reject
+  redirects and oversized responses.
+- Run with a read-only filesystem, dropped capabilities, no published ports,
+  bounded resources and console logs without arguments or service credentials.
+- Publish opt-in Docker Hub builds for amd64 and arm64. Separate the codex-test
+  preview tag from stable release tags.
+
 ## v1.0.2 - 2025-05-25
 
 ### 📦 Other
@@ -10,7 +31,7 @@
 
 ## v1.0.1 - 2025-05-25
 
-### 📦 Other
+### 📦 Others
 
 - build(deps): bump actions/checkout from 4.1.6 to 4.1.7
 - build(deps): bump certifi from 2024.2.2 to 2024.7.4

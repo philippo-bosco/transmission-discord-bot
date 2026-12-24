@@ -1,52 +1,108 @@
-from interactions import Embed
-from transmission_rpc import Torrent
+import asyncio
+from collections.abc import Callable
+from functools import wraps
+from inspect import signature
+
+from interactions import (
+    ContextType,
+    Embed,
+    OptionType,
+    Permissions,
+    slash_command,
+    slash_option,
+)
+from transmission_rpc import (
+    Client,
+    Torrent,
+    TransmissionError,
+    TransmissionTimeoutError,
+)
+
+from utils.bot import PrivateContext
+from utils.logging import logger
+from utils.rpc import HASH, RPC_ERRORS, connect
 
 
-async def validate_torrent_command(
-    ctx, id: int, torrents: list[Torrent], target_status: str
-) -> Embed | None:
-    """Handle common functionality for torrent commands."""
+def warning(message: str) -> Embed:
+    return Embed(title=message, color=0xF1C40F)
 
-    # Check if torrent ID is provided
-    if not id:
-        return Embed(
-            title=":warning: Missing Torrent ID",
-            description="Please provide the ID of the torrent you want to process.",
-            color=0xF1C40F,
-        )
 
-    # Check if the provided ID is a positive integer
-    if not isinstance(id, int) or id <= 0:
-        return Embed(
-            title=":warning: Invalid Torrent ID",
-            description="Please provide a positive integer.",
-            color=0xF1C40F,
-        )
+def torrent_command(name: str, description: str):
+    def decorate(callback):
+        params = signature(callback)
 
-    # Check if there are no active torrents
-    if not torrents:
-        return Embed(
-            title=":warning: No Torrents Found",
-            description="No active torrents found.",
-            color=0xF1C40F,
-        )
+        @wraps(callback)
+        async def guarded(self, ctx, **options):
+            async def operation():
+                try:
+                    params.bind(self, ctx, **options)
+                except TypeError:
+                    return warning("Invalid options. Refresh Discord and try again.")
+                for key in ("id", "page"):
+                    if key in options:
+                        value = options[key]
+                        if type(value) is not int or not 1 <= value <= 2**31 - 1:
+                            return warning("Invalid number.")
+                return await callback(self, ctx, **options)
 
-    # Check if the provided ID exists in the list of torrents
-    ids = [torrent.id for torrent in torrents]
-    if id not in ids:
-        return Embed(
-            title=":warning: Invalid Torrent ID",
-            description="This torrent does not exist.",
-            color=0xF1C40F,
-        )
+            await ctx.client.access.dispatch(ctx, name, operation)
 
-    # Check if the torrent is already in the desired state
-    torrent = next((t for t in torrents if t.id == id), None)
-    if torrent.status == target_status:
-        return Embed(
-            title=":ballot_box_with_check: Torrent is already in the desired state.",
-            description=f"Torrent with ID {id} is already {target_status}.",
-            color=0x3498DB,
-        )
+        return slash_command(
+            name="torrents",
+            description="Manage Transmission",
+            sub_cmd_name=name,
+            sub_cmd_description=description,
+            default_member_permissions=Permissions(0),
+            contexts=[ContextType.GUILD],
+        )(guarded)
 
-    return None  # Return None if validation passes
+    return decorate
+
+
+def torrent_id():
+    return slash_option(
+        name="id",
+        description="Torrent ID from /torrents list",
+        opt_type=OptionType.INTEGER,
+        required=True,
+        min_value=1,
+        max_value=2**31 - 1,
+    )
+
+
+def safe_name(name: str) -> str:
+    # Keep letters and numbers, suppress Markdown, links, mentions and bidi controls.
+    text = "".join(c if c.isalnum() or c in " -+()" else " " for c in name[:160])
+    return " ".join(text.split()) or "Unnamed"
+
+
+def find_torrent(client: Client, torrent_id: int) -> Torrent | None:
+    torrents = client.get_torrents(ids=[torrent_id], arguments=["name", "status"])
+    if len(torrents) != 1 or torrents[0].id != torrent_id:
+        return None
+    torrent = torrents[0]
+    if not HASH.fullmatch(torrent.hash_string):
+        raise TransmissionError("Invalid torrent hash")
+    return torrent
+
+
+async def run_rpc(ctx: PrivateContext, operation: Callable[[Client], Embed]) -> Embed:
+    settings = ctx.client.settings
+    access = ctx.client.access
+    command = access.active.get(ctx.author_id)
+    if not command or not access.authorize(ctx, command):
+        return warning("Access denied.")
+
+    def execute():
+        with connect(settings, command) as client:
+            return operation(client)
+
+    try:
+        return await asyncio.to_thread(execute)
+    except RPC_ERRORS as exc:
+        logger.error("RPC operation failed (%s)", type(exc).__name__)
+        if isinstance(exc, TransmissionTimeoutError):
+            return warning(
+                "Request timed out. Check the torrent state before retrying."
+            )
+        return warning("Request failed. Check the torrent state before retrying.")

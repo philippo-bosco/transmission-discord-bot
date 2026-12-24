@@ -1,96 +1,53 @@
-from interactions import Embed, Extension, SlashContext, slash_command
-from transmission_rpc import Client, TransmissionError
-from utils.env import get_env
-from utils.logging import logger
+from interactions import Embed, Extension, OptionType, slash_option
+from transmission_rpc import Client, Status
+
+from utils.bot import PrivateContext
+from utils.rpc import PAGE_SIZE
+from utils.torrent_utils import run_rpc, safe_name, torrent_command
+
+ICONS = {
+    Status.DOWNLOADING: "⬇️",
+    Status.SEEDING: "⬆️",
+    Status.STOPPED: "⏸️",
+    Status.CHECKING: "🔍",
+    Status.DOWNLOAD_PENDING: "⏳",
+    Status.SEED_PENDING: "⏳",
+    Status.CHECK_PENDING: "⏳",
+}
+
+
+def torrent_page(client: Client, page: int) -> Embed:
+    # Transmission has no offset parameter. Fetch names only for the selected IDs.
+    ids = sorted(t.id for t in client.get_torrents(arguments=["id"]))
+    if not ids:
+        return Embed(title="No torrents found", color=0xF1C40F)
+    pages = (len(ids) + PAGE_SIZE - 1) // PAGE_SIZE
+    if not 1 <= page <= pages:
+        return Embed(title=f"Choose a page between 1 and {pages}", color=0xF1C40F)
+    start = (page - 1) * PAGE_SIZE
+    selected = ids[start : start + PAGE_SIZE]
+    torrents = client.get_torrents(
+        ids=list(selected), arguments=["name", "status", "percentDone"]
+    )
+    if sorted(t.id for t in torrents) != selected:
+        return Embed(title="List changed. Please refresh.", color=0xF1C40F)
+    embed = Embed(title=f"Torrents • {len(ids)} total", color=0x3498DB)
+    for torrent in sorted(torrents, key=lambda t: t.id):
+        status = torrent.status
+        name = safe_name(torrent.name)
+        embed.add_field(
+            name=f"{ICONS[status]} ID: {int(torrent.id)}",
+            value=f"**Name:** {name}\n**Status:** {status.value}\n**Progress:** {torrent.progress:.1f}%",
+            inline=False,
+        )
+    embed.set_footer(text=f"Page {page}/{pages} • /torrents list page:<number>")
+    return embed
 
 
 class List(Extension):
-    """Cog for listing active torrents."""
-
-    def __init__(self, bot: Client):
-        self.bot = bot
-
-    async def get_transmission_client(ctx: SlashContext) -> Client | None:
-        """Gets the Transmission client, handling potential errors."""
-        try:
-            return Client(
-                host=get_env("TRANSMISSION_HOST"),
-                port=get_env("TRANSMISSION_PORT"),
-                username=get_env("TRANSMISSION_USERNAME"),
-                password=get_env("TRANSMISSION_PASSWORD"),
-            )
-        except TransmissionError as e:
-            logger.error(f"TransmissionError: {e}")
-            await ctx.send(
-                "Error connecting to Transmission. Please check the settings and try again."
-            )
-        except Exception as e:
-            logger.error(f"Unexpected error connecting to Transmission: {e}")
-            await ctx.send(
-                "An unexpected error occurred while connecting to Transmission. Please try again later."
-            )
-        return None  # Indicate failure by returning None
-
-    @slash_command(
-        name="torrents",
-        description="Manage Transmission",
-        scopes=[get_env("SERVER_ID")],
-        sub_cmd_name="list",
-        sub_cmd_description="Listing torrents.",
+    @torrent_command("list", "Show torrents and their progress.")
+    @slash_option(
+        name="page", description="Page number", opt_type=OptionType.INTEGER, min_value=1
     )
-    async def list(self, ctx: SlashContext):
-        logger.info("List command received.")
-
-        tc = await self.get_transmission_client()
-
-        if tc is None:
-            await ctx.send(
-                "Error connecting to Transmission. Please check the settings and try again."
-            )
-            return  # Handle the error (connection failed)
-
-        try:
-            torrents = tc.get_torrents()
-
-            no_torrents = Embed(
-                title=":man_shrugging: No Torrents Found",
-                description="No active torrents found.",
-                color=0xF1C40F,
-            )
-
-            if not torrents:
-                await ctx.send(embeds=no_torrents)
-                return
-
-            embed = Embed(
-                title="Active Torrents",
-                color=0x3498DB,
-            )
-
-            for torrent in torrents:
-                progress = f"{torrent.percent_done:.1f}%"
-                status_emoji = (
-                    ":arrow_down:"
-                    if torrent.status == "downloading"
-                    else ":pause_button:"
-                )
-                embed.add_field(
-                    name=f"{status_emoji} ID: {torrent.id}",
-                    value=f"**Name**: {torrent.name}\n**Status**: {torrent.status}\n**Progress**: {progress}",
-                    inline=False,
-                )
-
-            await ctx.send(embeds=embed)
-
-        except TransmissionError as e:
-            error_message = f":warning: Error retrieving torrents: {e}"
-            await ctx.send(error_message)
-            logger.error(error_message)
-        except Exception as e:
-            error_message = f"Oops, something went wrong: {e}"
-            await ctx.message.reply(error_message)
-            logger.error(error_message)
-
-
-def setup(bot: Client):
-    List(bot)
+    async def list(self, ctx: PrivateContext, page: int = 1):
+        return await run_rpc(ctx, lambda client: torrent_page(client, page))

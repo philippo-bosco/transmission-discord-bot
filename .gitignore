@@ -126,6 +126,13 @@ web_modules/
 
 # dotenv environment variable files
 .env
+.env.*
+!.env.sample
+/secrets/
+*.key
+*.pem
+compose.override.yaml
+compose.override.yml
 .env.development.local
 .env.test.local
 .env.production.local
@@ -172,6 +179,7 @@ dist
 
 # Stores VSCode versions used for testing VSCode extensions
 .vscode-test
+.vscode
 
 # yarn v2
 .yarn/cache
@@ -519,3 +527,4 @@ $RECYCLE.BIN/
 # End of https://www.toptal.com/developers/gitignore/api/visualstudiocode,macos,linux,node,pycharm,python,windows
 
 # Custom rules (everything added below won't be overriden by 'Generate .gitignore File' if you use 'Update' option)
+TODO.md

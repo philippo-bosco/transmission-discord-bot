@@ -1,71 +1,26 @@
-from interactions import Client, Embed, Extension, SlashContext, slash_command
-from utils.env import get_env
-from utils.logging import logger
+from interactions import Embed, Extension
+
+from utils.bot import PrivateContext
+from utils.torrent_utils import torrent_command
 
 
 class Help(Extension):
-    """Provides help information about the bot's commands."""
-
-    def __init__(self, bot: Client):
-        self.bot = bot
-        self.bot_name = bot.app.name
-
-    @slash_command(
-        name="torrents",
-        description="Manage Transmission",
-        scopes=[get_env("SERVER_ID")],
-        sub_cmd_name="help",
-        sub_cmd_description="Get help about available commands.",
-    )
-    async def help(self, ctx: SlashContext):
-        logger.info("Help command received.")
-
-        bot_name = self.bot_name
-
-        embed = Embed(
-            title=f"🤖 {bot_name} Help",
-            description=f"Welcome to the {bot_name}! Here's a list of available commands:",
-            color=0x11806A,
-        )
-
-        embed.add_field(
-            name="/torrents add",
-            value="Add a new torrent.\n**Options**:\n- `url` (required): Torrent file URL or magnet link.\n- `destination` (optional): Directory to save the torrent.",
-            inline=False,
-        )
-
-        embed.add_field(
-            name="/torrents list",
-            value="List active torrents.",
-            inline=False,
-        )
-
-        embed.add_field(
-            name="/torrents pause",
-            value="Pause an active torrent.\n**Options**:\n - `id` (required): ID of the torrent to pause.",
-            inline=False,
-        )
-
-        embed.add_field(
-            name="/torrents remove",
-            value="Remove a torrent.\n**Options**:\n - `id` (required): ID of the torrent to remove.",
-            inline=False,
-        )
-
-        embed.add_field(
-            name="/torrents resume",
-            value="Resume a paused torrent.\n**Options**:\n - `id` (required): ID of the torrent to resume.",
-            inline=False,
-        )
-
-        embed.add_field(
-            name="/torrents help",
-            value="Show this help message.",
-            inline=False,
-        )
-
-        await ctx.send(embeds=embed)
-
-
-def setup(bot):
-    Help(bot)
+    @torrent_command("help", "Show available commands.")
+    async def help(self, ctx: PrivateContext):
+        commands = {
+            "list": "Show torrent IDs, state and progress. Optionally select a page.",
+            "help": "Show this guide.",
+        }
+        if ctx.author_id in ctx.client.settings.operators:
+            commands.update(
+                add="Enter a 40-character public v1 info hash in url. No trackers or paths.",
+                pause="Stop one torrent by ID.",
+                resume="Resume one stopped torrent by ID.",
+                remove="Request a private confirmation code. Files are always kept.",
+            )
+        embed = Embed(title="Transmission • Commands", color=0x11806A)
+        for command, description in commands.items():
+            embed.add_field(
+                name=f"/torrents {command}", value=description, inline=False
+            )
+        return embed

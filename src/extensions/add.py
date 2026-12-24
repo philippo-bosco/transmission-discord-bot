@@ -1,90 +1,32 @@
-from interactions import (
-    Embed,
-    Extension,
-    OptionType,
-    SlashContext,
-    slash_command,
-    slash_option,
-)
-from transmission_rpc import Client, TransmissionError
-from utils.env import get_env
-from utils.logging import logger
+from interactions import Embed, Extension, OptionType, slash_option
+
+from utils.bot import PrivateContext
+from utils.rpc import HASH, MAGNET_PREFIX
+from utils.torrent_utils import run_rpc, torrent_command, warning
 
 
 class Add(Extension):
-    """Cog for adding torrents."""
-
-    def __init__(self, bot: Client):
-        self.bot = bot
-
-    async def get_transmission_client(ctx: SlashContext) -> Client | None:
-        """Gets the Transmission client, handling potential errors."""
-        try:
-            return Client(
-                host=get_env("TRANSMISSION_HOST"),
-                port=get_env("TRANSMISSION_PORT"),
-                username=get_env("TRANSMISSION_USERNAME"),
-                password=get_env("TRANSMISSION_PASSWORD"),
-            )
-        except TransmissionError as e:
-            logger.error(f"TransmissionError: {e}")
-            await ctx.send(
-                "Error connecting to Transmission. Please check the settings and try again."
-            )
-        except Exception as e:
-            logger.error(f"Unexpected error connecting to Transmission: {e}")
-            await ctx.send(
-                "An unexpected error occurred while connecting to Transmission. Please try again later."
-            )
-        return None  # Indicate failure by returning None
-
-    @slash_command(
-        name="torrents",
-        description="Manage Transmission",
-        scopes=[get_env("SERVER_ID")],
-        sub_cmd_name="add",
-        sub_cmd_description="Add torrents.",
-    )
+    @torrent_command("add", "Add a torrent by its public v1 info hash.")
     @slash_option(
         name="url",
-        description="URL of the torrent file or magnet link.",
+        description="40 hex digits or a magnet containing only xt=urn:btih:<hash>",
         opt_type=OptionType.STRING,
         required=True,
+        max_length=60,
     )
-    @slash_option(
-        name="destination",
-        description="The directory where the torrent should be downloaded. (Optional)",
-        opt_type=OptionType.STRING,
-        required=False,
-    )
-    async def add(self, ctx: SlashContext, url: str, destination: str = None):
-        logger.info("Add command received.")
+    async def add(self, ctx: PrivateContext, url: str):
+        info_hash = url.removeprefix(MAGNET_PREFIX) if isinstance(url, str) else ""
+        if not HASH.fullmatch(info_hash):
+            return warning(
+                "Use a 40-digit hex info hash without URLs, trackers or parameters."
+            )
+        magnet = MAGNET_PREFIX + info_hash.lower()
 
-        tc = await self.get_transmission_client()
-
-        if tc is None:
-            return  # Handle the error (connection failed)
-
-        try:
-            torrent = tc.add_torrent(url, download_dir=destination)
-
-            embed = Embed(
-                title=":white_check_mark: Torrent Added",
-                description=f"**ID:** {torrent.id}\n" f"**Name:** {torrent.name}\n",
+        def add_torrent(client):
+            torrent = client.add_torrent(magnet)
+            return Embed(
+                title=f"Torrent {int(torrent.id)} added or already present",
                 color=0x2ECC71,
             )
 
-            await ctx.send(embeds=embed)
-
-        except TransmissionError as e:
-            error_message = f":warning: Error adding torrent: {e}"
-            await ctx.send(error_message)
-            logger.error(error_message)
-        except Exception as e:
-            error_message = f"Oops, something went wrong: {e}"
-            await ctx.message.reply(error_message)
-            logger.error(error_message)
-
-
-def setup(bot: Client):
-    Add(bot)
+        return await run_rpc(ctx, add_torrent)
