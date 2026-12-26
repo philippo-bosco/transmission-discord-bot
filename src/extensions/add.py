@@ -1,9 +1,70 @@
+from time import sleep
+
 from interactions import CommandType, Embed, Extension, OptionType, listen, slash_option
 
 from utils.bot import PrivateContext
+from utils.destinations import MAX_DESTINATION_LENGTH
 from utils.logging import logger
 from utils.magnet import MAX_URL_LENGTH, normalize_magnet
-from utils.torrent_utils import run_rpc, torrent_command, warning
+from utils.rpc import (
+    HASH,
+    RPC_ERRORS,
+    AddRejected,
+    AddResult,
+    PrivateClient,
+)
+from utils.torrent_utils import add_torrent_field, run_rpc, torrent_command, warning
+
+STATUS_RETRIES = 2
+
+
+def valid_options(options: list[dict[str, object]]) -> bool:
+    if len(options) != 2:
+        return False
+    url, destination = options
+    return (
+        url.get("name") == "url"
+        and url.get("type") == OptionType.STRING
+        and url.get("required") is True
+        and url.get("max_length") == MAX_URL_LENGTH
+        and destination.get("name") == "destination"
+        and destination.get("type") == OptionType.STRING
+        and not destination.get("required")
+        and destination.get("max_length") == MAX_DESTINATION_LENGTH
+        and not destination.get("choices")
+        and not destination.get("autocomplete")
+    )
+
+
+def added_embed(client: PrivateClient, result: AddResult) -> Embed:
+    embed = Embed(title="Torrent added", color=0x2ECC71)
+    # This runs in run_rpc's worker thread. Retry only the read while the
+    # daemon discovers the magnet's metadata, never the mutation.
+    try:
+        for attempt in range(STATUS_RETRIES + 1):
+            if attempt:
+                sleep(1)
+            torrent = client.get_added_torrent()
+            if torrent is None:
+                continue
+            pending = (
+                torrent.get("metadataPercentComplete", 1) < 1
+                or not torrent.name.strip()
+                or HASH.fullmatch(torrent.name) is not None
+            )
+            if pending and attempt < STATUS_RETRIES:
+                continue
+            add_torrent_field(embed, torrent)
+            if pending:
+                embed.set_footer(text="Metadata pending. Refresh with /torrents list.")
+            return embed
+    except RPC_ERRORS as exc:
+        logger.warning("Added torrent status unavailable (%s)", type(exc).__name__)
+
+    embed.description = (
+        f"Torrent ID {result.torrent_id}. Status unavailable. Check /torrents list."
+    )
+    return embed
 
 
 class Add(Extension):
@@ -20,25 +81,24 @@ class Add(Extension):
             logger.warning("Could not verify /torrents add registration on Discord")
             return
         verified = any(
-            option.get("name") == "url"
-            and option.get("type") == OptionType.STRING
-            and option.get("required") is True
-            and option.get("max_length") == MAX_URL_LENGTH
+            valid_options(sub.get("options", []))
             for command in commands
             if command.get("type") == CommandType.CHAT_INPUT
             and command.get("name") == "torrents"
             for sub in command.get("options", [])
             if sub.get("type") == OptionType.SUB_COMMAND and sub.get("name") == "add"
-            for option in sub.get("options", [])
         )
         if verified:
             logger.info(
-                "Discord confirmed /torrents add url max_length=%d", MAX_URL_LENGTH
+                "Discord confirmed /torrents add url max_length=%d and optional destination",
+                MAX_URL_LENGTH,
             )
         else:
             logger.error("Discord /torrents add definition missing or out of date")
 
-    @torrent_command("add", "Add a public torrent from a magnet link or v1 info hash.")
+    @torrent_command(
+        "add", "Add a public magnet or v1 info hash with an optional destination."
+    )
     @slash_option(
         name="url",
         description=(
@@ -49,7 +109,14 @@ class Add(Extension):
         required=True,
         max_length=MAX_URL_LENGTH,
     )
-    async def add(self, ctx: PrivateContext, url: str):
+    @slash_option(
+        name="destination",
+        description="Exact download path inside Transmission. Unknown paths use the default destination.",
+        opt_type=OptionType.STRING,
+        required=False,
+        max_length=MAX_DESTINATION_LENGTH,
+    )
+    async def add(self, ctx: PrivateContext, url: str, destination: str | None = None):
         magnet = normalize_magnet(url)
         if magnet is None:
             return warning(
@@ -57,11 +124,33 @@ class Add(Extension):
                 f"Maximum {MAX_URL_LENGTH} characters."
             )
 
-        def add_torrent(client):
-            torrent = client.add_torrent(magnet)
-            return Embed(
-                title=f"Torrent {int(torrent.id)} added or already present",
-                color=0x2ECC71,
-            )
+        policy = ctx.client.settings.destinations
+        recognized = policy.accepts(destination)
+        download_dir = destination if recognized else policy.default
+
+        def add_torrent(client: PrivateClient):
+            try:
+                result = client.add_magnet(magnet, download_dir)
+            except AddRejected:
+                return Embed(title="Transmission rejected the torrent", color=0xE74C3C)
+            if result.duplicate:
+                return Embed(
+                    title=f"Torrent {result.torrent_id} already present",
+                    description="No new torrent was added.",
+                    color=0xF1C40F,
+                )
+            embed = added_embed(client, result)
+            # Only a successful new addition can reveal whether a guess matched.
+            if destination is not None:
+                embed.add_field(
+                    name="Destination",
+                    value=(
+                        "Requested destination selected."
+                        if recognized
+                        else "Destination not recognized. Using the default destination."
+                    ),
+                    inline=False,
+                )
+            return embed
 
         return await run_rpc(ctx, add_torrent)

@@ -1,19 +1,9 @@
 from interactions import Embed, Extension, OptionType, slash_option
-from transmission_rpc import Client, Status
+from transmission_rpc import Client
 
 from utils.bot import PrivateContext
 from utils.rpc import PAGE_SIZE
-from utils.torrent_utils import run_rpc, safe_name, torrent_command
-
-ICONS = {
-    Status.DOWNLOADING: "⬇️",
-    Status.SEEDING: "⬆️",
-    Status.STOPPED: "⏸️",
-    Status.CHECKING: "🔍",
-    Status.DOWNLOAD_PENDING: "⏳",
-    Status.SEED_PENDING: "⏳",
-    Status.CHECK_PENDING: "⏳",
-}
+from utils.torrent_utils import add_torrent_field, run_rpc, torrent_command
 
 
 def torrent_page(client: Client, page: int) -> Embed:
@@ -33,13 +23,7 @@ def torrent_page(client: Client, page: int) -> Embed:
         return Embed(title="List changed. Please refresh.", color=0xF1C40F)
     embed = Embed(title=f"Torrents • {len(ids)} total", color=0x3498DB)
     for torrent in sorted(torrents, key=lambda t: t.id):
-        status = torrent.status
-        name = safe_name(torrent.name)
-        embed.add_field(
-            name=f"{ICONS[status]} ID: {int(torrent.id)}",
-            value=f"**Name:** {name}\n**Status:** {status.value}\n**Progress:** {torrent.progress:.1f}%",
-            inline=False,
-        )
+        add_torrent_field(embed, torrent)
     embed.set_footer(text=f"Page {page}/{pages} • /torrents list page:<number>")
     return embed
 

@@ -1,47 +1,53 @@
-name: transmission-discord-bot-local
 services:
   bot:
-    build: .
-    image: "${BOT_IMAGE:?Set BOT_IMAGE to a published image or local build tag}"
-    restart: unless-stopped
-    init: true
+    image: "${BOT_IMAGE:?Set BOT_IMAGE}"
+    pull_policy: "${BOT_PULL_POLICY:-always}"
+    environment:
+      # Required
+      - SERVER_ID=${SERVER_ID:?Set SERVER_ID}
+      - ALLOWED_CHANNEL_ID=${ALLOWED_CHANNEL_ID:?Set ALLOWED_CHANNEL_ID}
+      - ALLOWED_ROLE_ID=${ALLOWED_ROLE_ID:?Set ALLOWED_ROLE_ID}
+      - ALLOWED_USER_IDS=${ALLOWED_USER_IDS:?Set ALLOWED_USER_IDS}
+      - DISCORD_TOKEN=${DISCORD_TOKEN:?Set DISCORD_TOKEN}
+      - TRANSMISSION_USERNAME=${TRANSMISSION_USERNAME:?Set TRANSMISSION_USERNAME}
+      - TRANSMISSION_PASSWORD=${TRANSMISSION_PASSWORD:?Set TRANSMISSION_PASSWORD}
+
+      # Optional
+      - TRANSMISSION_HOST=${TRANSMISSION_HOST:-transmission}
+      - TRANSMISSION_PROTOCOL=${TRANSMISSION_PROTOCOL:-http}
+      - TRANSMISSION_PORT=${TRANSMISSION_PORT:-} # 9091 HTTP, 443 HTTPS
+      - OPERATOR_USER_IDS=${OPERATOR_USER_IDS:-} # empty grants all allowed users write access
+      - ALLOWED_DOWNLOAD_DIRS=${ALLOWED_DOWNLOAD_DIRS:-}
+      - DEFAULT_DOWNLOAD_DIR=${DEFAULT_DOWNLOAD_DIR:-}
+
+      # Private CA for HTTPS only. Uncomment the next three lines and set the host path.
+      # - TRANSMISSION_CA_FILE=/run/rpc-ca.crt
+    # volumes:
+    #   - /absolute/path/rpc-ca.crt:/run/rpc-ca.crt:ro
+
     user: "10001:10001"
+    init: true
     read_only: true
-    cap_drop: [ALL]
+    cap_drop:
+      - ALL
     security_opt:
       - no-new-privileges:true
-    pids_limit: 64
-    mem_limit: 256m
-    cpus: 1.0
+
+    pids_limit: ${BOT_PIDS_LIMIT:-64}
+    mem_limit: ${BOT_MEM_LIMIT:-256m}
+    cpus: ${BOT_CPUS:-1.0}
     ulimits:
       core: 0
-      nofile:
-        soft: 256
-        hard: 256
+      nofile: ${BOT_NOFILE:-256}
     logging:
       driver: local
       options:
-        max-size: "5m"
-        max-file: "3"
-    environment:
-      SERVER_ID: "${SERVER_ID:?Set SERVER_ID}"
-      ALLOWED_CHANNEL_ID: "${ALLOWED_CHANNEL_ID:?Set ALLOWED_CHANNEL_ID}"
-      ALLOWED_ROLE_ID: "${ALLOWED_ROLE_ID:?Set ALLOWED_ROLE_ID}"
-      ALLOWED_USER_IDS: "${ALLOWED_USER_IDS:?Set ALLOWED_USER_IDS}"
-      OPERATOR_USER_IDS: "${OPERATOR_USER_IDS:-}"
-      TRANSMISSION_HOST: "${TRANSMISSION_HOST:-transmission}"
-      TRANSMISSION_PROTOCOL: "${TRANSMISSION_PROTOCOL:-http}"
-      TRANSMISSION_PORT: "${TRANSMISSION_PORT:-}"
-      BOT_SECRETS_DIR: /run/secrets
-    secrets:
-      - discord_token
-      - transmission_username
-      - transmission_password
+        max-size: "${BOT_LOG_MAX_SIZE:-5m}"
+        max-file: "${BOT_LOG_MAX_FILE:-3}"
+    restart: unless-stopped
 
-secrets:
-  discord_token:
-    file: ./secrets/discord_token
-  transmission_username:
-    file: ./secrets/transmission_username
-  transmission_password:
-    file: ./secrets/transmission_password
+# For a separate stack, uncomment and enter the existing private network name.
+# networks:
+#   default:
+#     external: true
+#     name: your_existing_network

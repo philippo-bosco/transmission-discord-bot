@@ -6,10 +6,12 @@ import time
 from base64 import b64encode
 from collections.abc import Mapping
 from contextlib import contextmanager
+from dataclasses import dataclass
 from ipaddress import IPv4Address, IPv4Network
 
 from transmission_rpc import (
     Client,
+    Torrent,
     TransmissionAuthError,
     TransmissionConnectError,
     TransmissionError,
@@ -19,6 +21,7 @@ from urllib3 import HTTPConnectionPool, HTTPSConnectionPool, Timeout
 from urllib3.exceptions import HTTPError
 from urllib3.exceptions import TimeoutError as HTTPTimeout
 
+from utils.destinations import NO_DESTINATIONS, Destinations
 from utils.env import Settings
 from utils.logging import library_logger
 
@@ -31,6 +34,9 @@ PAGE_SIZE = 10
 SESSION = "X-Transmission-Session-Id"
 MAGNET_PREFIX = "magnet:?xt=urn:btih:"
 HASH = re.compile(r"[0-9a-fA-F]{40}")
+ADD_STATUS_FIELDS = frozenset(
+    {"id", "hashString", "name", "status", "percentDone", "metadataPercentComplete"}
+)
 MUTATIONS = {
     "pause": "torrent-stop",
     "resume": "torrent-start",
@@ -47,13 +53,31 @@ RPC_ERRORS = (
 )
 
 
-def permitted(command: str, method: str, args: Mapping[str, object]) -> bool:
+class AddRejected(TransmissionError):
+    """Transmission explicitly declined the add request."""
+
+
+@dataclass(frozen=True, repr=False)
+class AddResult:
+    torrent_id: int
+    info_hash: str
+    duplicate: bool
+
+
+def permitted(
+    command: str,
+    method: str,
+    args: Mapping[str, object],
+    *,
+    addition: AddResult | None = None,
+    destinations: Destinations = NO_DESTINATIONS,
+) -> bool:
     """Constrain the actual outgoing payload, even if an extension changes."""
     if command not in {"probe", "list", "add", *MUTATIONS}:
         return False
     if method == "session-get":
         return not args
-    if method == "torrent-get" and command in {"probe", "list", *MUTATIONS}:
+    if method == "torrent-get" and command in {"probe", "list", "add", *MUTATIONS}:
         requested = args.get("fields")
         if (
             not isinstance(requested, list)
@@ -65,18 +89,37 @@ def permitted(command: str, method: str, args: Mapping[str, object]) -> bool:
         if fields <= {"id", "hashString"} and set(args) == {"fields"}:
             return command in {"list", "probe"}
         ids = args.get("ids")
-        return (
-            command != "probe"
-            and set(args) == {"fields", "ids"}
-            and fields <= {"id", "hashString", "status", "name", "percentDone"}
-            and isinstance(ids, list)
-            and 1 <= len(ids) <= (PAGE_SIZE if command == "list" else 1)
-            and all(type(item) is int and 0 < item <= 2**31 - 1 for item in ids)
-        )
+        if (
+            set(args) != {"fields", "ids"}
+            or not isinstance(ids, list)
+            or not 1 <= len(ids) <= (PAGE_SIZE if command == "list" else 1)
+            or not all(type(item) is int and 0 < item <= 2**31 - 1 for item in ids)
+        ):
+            return False
+        if command == "add":
+            return (
+                addition is not None
+                and not addition.duplicate
+                and fields == ADD_STATUS_FIELDS
+                and ids == [addition.torrent_id]
+            )
+        return command != "probe" and fields <= {
+            "id",
+            "hashString",
+            "status",
+            "name",
+            "percentDone",
+        }
     if command == "add" and method == "torrent-add":
         value = args.get("filename")
+        if "download-dir" in args:
+            if not destinations.accepts(args["download-dir"]):
+                return False
+        elif destinations.default is not None:
+            return False
         return (
-            set(args) == {"filename"}
+            addition is None
+            and set(args) <= {"filename", "download-dir"}
             and isinstance(value, str)
             and value.startswith(MAGNET_PREFIX)
             and HASH.fullmatch(value[len(MAGNET_PREFIX) :]) is not None
@@ -113,6 +156,8 @@ class PrivateClient(Client):
 
     def __init__(self, settings: Settings, pool: HTTPConnectionPool, command: str):
         self.command = command
+        self._destinations = settings.destinations
+        self._addition: AddResult | None = None
         self.pool = pool
         self.deadline = time.monotonic() + 25
         auth = b64encode(f"{settings.username}:{settings.password}".encode()).decode(
@@ -133,8 +178,80 @@ class PrivateClient(Client):
             logger=library_logger,
         )
 
+    def add_magnet(self, magnet: str, download_dir: str | None = None) -> AddResult:
+        # Client.add_torrent merges torrent-added and torrent-duplicate. Read
+        # the original response through the same guarded transport instead.
+        arguments = {"filename": magnet}
+        if download_dir is not None:
+            arguments["download-dir"] = download_dir
+        raw = self._http_query({"method": "torrent-add", "arguments": arguments})
+        response = json.loads(raw)
+        if not isinstance(response, dict) or not isinstance(
+            response.get("result"), str
+        ):
+            raise TransmissionError("Invalid add response")
+        if response["result"] != "success":
+            raise AddRejected()
+        args = response.get("arguments")
+        if (
+            not isinstance(args, dict)
+            or len({"torrent-added", "torrent-duplicate"} & args.keys()) != 1
+        ):
+            raise TransmissionError("Ambiguous add response")
+        duplicate = "torrent-duplicate" in args
+        item = args["torrent-duplicate" if duplicate else "torrent-added"]
+        if not isinstance(item, dict):
+            raise TransmissionError("Invalid torrent")
+        torrent_id = item.get("id")
+        info_hash = item.get("hashString")
+        if (
+            type(torrent_id) is not int
+            or not 1 <= torrent_id <= 2**31 - 1
+            or not isinstance(info_hash, str)
+            or not HASH.fullmatch(info_hash)
+            or MAGNET_PREFIX + info_hash.lower() != magnet.lower()
+        ):
+            raise TransmissionError("Invalid torrent identity")
+        self._addition = AddResult(torrent_id, info_hash.lower(), duplicate)
+        return self._addition
+
+    def get_added_torrent(self) -> Torrent | None:
+        """Only report the confirmed addition, even if its ID was reused."""
+        result = self._addition
+        if result is None or result.duplicate:
+            raise TransmissionError("No new torrent")
+        torrents = self.get_torrents(
+            ids=[result.torrent_id], arguments=ADD_STATUS_FIELDS
+        )
+        if not torrents:
+            return None
+        torrent = torrents[0]
+        if (
+            len(torrents) != 1
+            or type(torrent.id) is not int
+            or torrent.id != result.torrent_id
+            or not isinstance(torrent.hash_string, str)
+            or torrent.hash_string.lower() != result.info_hash
+            or not isinstance(torrent.name, str)
+            or type(torrent.get("status")) is not int
+        ):
+            raise TransmissionError("Invalid status response")
+        for value in (
+            torrent.get("percentDone"),
+            torrent.get("metadataPercentComplete", 1),
+        ):
+            if type(value) not in (int, float) or not 0 <= value <= 1:
+                raise TransmissionError("Invalid progress")
+        return torrent
+
     def _http_query(self, query, timeout=None) -> str:
-        if not permitted(self.command, query["method"], query["arguments"]):
+        if not permitted(
+            self.command,
+            query["method"],
+            query["arguments"],
+            addition=self._addition,
+            destinations=self._destinations,
+        ):
             raise TransmissionError("Disallowed RPC operation")
         # transmission-rpc 7.0.13 transport hook. Only retry a session challenge.
         for attempt in range(2):

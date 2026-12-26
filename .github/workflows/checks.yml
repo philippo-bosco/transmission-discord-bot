@@ -13,23 +13,95 @@ permissions:
 jobs:
   verify:
     runs-on: ubuntu-latest
+    env:
+      BOT_IMAGE: transmission-discord-bot:ci
+      BOT_PULL_POLICY: never
+      SERVER_ID: "1"
+      ALLOWED_CHANNEL_ID: "2"
+      ALLOWED_ROLE_ID: "3"
+      ALLOWED_USER_IDS: "4"
+      DISCORD_TOKEN: example-token
+      TRANSMISSION_USERNAME: example-user
+      TRANSMISSION_PASSWORD: 'example$password'
+      UNRELATED_SERVICE_KEY: ignored
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Validate local Compose configuration with sample values
+      - name: Validate standalone Compose templates and README without an env file
         run: |
-          printf 'BOT_IMAGE=transmission-discord-bot:ci\nSERVER_ID=1\nALLOWED_CHANNEL_ID=2\nALLOWED_ROLE_ID=3\nALLOWED_USER_IDS=4\nTRANSMISSION_HOST=localhost\n' > .env
+          python3 - <<'PY'
+          import json, os, subprocess
+          from pathlib import Path
+
+          def service(file, **settings):
+              data = subprocess.check_output(
+                  ["docker", "compose", "-f", file, "config", "--format", "json"],
+                  env={**os.environ, **settings},
+              )
+              return json.loads(data)["services"]["bot"]
+
+          example = Path("README.md").read_text().split("```yaml\n", 1)[1].split("```", 1)[0]
+          assert example == Path("compose.yaml").read_text()
+
+          bot = service("compose.yaml", BOT_PULL_POLICY="")
+          assert bot["pull_policy"] == "always" and not bot.get("secrets")
+          assert not any(bot.get(key) for key in ("build", "ports", "volumes"))
+          assert bot["read_only"] and bot["user"] == "10001:10001"
+          assert bot["cap_drop"] == ["ALL"] and bot["security_opt"] == ["no-new-privileges:true"]
+          assert bot["pids_limit"] == 64 and int(bot["mem_limit"]) == 256 * 1024**2
+          assert float(bot["cpus"]) == 1 and bot["ulimits"]["nofile"] == 256
+          assert bot["logging"]["options"] == {"max-size": "5m", "max-file": "3"}
+          assert bot["environment"]["TRANSMISSION_HOST"] == "transmission"
+          assert not bot["environment"]["TRANSMISSION_PORT"]
+          assert "UNRELATED_SERVICE_KEY" not in bot["environment"]
+
+          custom = service("compose.yaml", BOT_MEM_LIMIT="384m", BOT_LOG_MAX_FILE="4")
+          assert custom["pull_policy"] == "never" and int(custom["mem_limit"]) == 384 * 1024**2
+          assert custom["logging"]["options"]["max-file"] == "4"
+          assert custom["environment"] == bot["environment"]
+
+          files = service("compose.secrets.yaml", BOT_PULL_POLICY="")
+          assert len(files.pop("secrets")) == 3
+          assert files["environment"].pop("BOT_SECRETS_DIR") == "/run/secrets"
+          for key in ("DISCORD_TOKEN", "TRANSMISSION_USERNAME", "TRANSMISSION_PASSWORD"):
+              assert bot["environment"].pop(key)
+          assert files == bot
+          PY
+      - name: Build and run offline checks
+        run: |
+          docker build --tag "$BOT_IMAGE" .
+          docker compose run --rm --no-deps bot --check
+          docker compose run --rm --no-deps bot --check-config
+          docker run --rm --network=none --read-only transmission-discord-bot:ci --check
+      - name: Verify the optional file-only deployment
+        run: |
           mkdir secrets
           for name in discord_token transmission_username transmission_password; do
             echo placeholder > "secrets/$name"
             chmod 400 "secrets/$name"
             sudo chown 10001:10001 "secrets/$name"
           done
-          docker compose config --quiet
-      - name: Build and run offline checks
+          unset DISCORD_TOKEN TRANSMISSION_USERNAME TRANSMISSION_PASSWORD
+          docker compose -f compose.secrets.yaml run --rm --no-deps bot --check-config
+      - name: Check destinations against real Docker mount metadata
         run: |
-          docker compose build bot
-          docker compose run --rm --no-deps bot --check
-          docker compose run --rm --no-deps bot --check-config
-          docker run --rm --network=none --read-only transmission-discord-bot:ci --check
+          set -o pipefail
+          mkdir "$RUNNER_TEMP/movies" "$RUNNER_TEMP/readonly"
+          fixture=$(docker create --network=none --volume /downloads \
+            --mount type=bind,source="$RUNNER_TEMP/movies",target=/movies \
+            --mount type=bind,source="$RUNNER_TEMP/readonly",target=/readonly,readonly transmission-discord-bot:ci)
+          trap 'docker rm -v "$fixture" >/dev/null' EXIT
+          export ALLOWED_DOWNLOAD_DIRS=/downloads,/movies DEFAULT_DOWNLOAD_DIR=/downloads
+          mounts='{{range .Mounts}}{{.Type}} {{.RW}} {{println (json .Destination)}}{{end}}'
+          docker inspect --type container --format "$mounts" "$fixture" |
+            docker compose run --rm --no-deps -T bot --check-destinations
+          for target in /readonly /missing /movies/subdir; do
+            export ALLOWED_DOWNLOAD_DIRS="/downloads,$target"
+            if docker inspect --type container --format "$mounts" "$fixture" |
+              docker compose run --rm --no-deps -T bot --check-destinations; then
+              exit 1
+            else
+              test "$?" -eq 2
+            fi
+          done

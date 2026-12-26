@@ -2,6 +2,24 @@
 
 ## v1.0.3 - Unreleased
 
+- Provide one copyable Compose template with explicit stack variables, a
+  private `transmission:9091` default and optional resource and log settings.
+  Stack editors can supply all required values without a local `.env` file.
+- For file credentials use `compose.secrets.yaml` on its own. CI checks the
+  README example and both templates. Keep the existing project name when
+  upgrading. Build local images with `docker build` before deploying.
+- Restore optional `destination` for `/torrents add`. Allow exact configured
+  Transmission mount targets and fall back to a safe default. Only the operator
+  receives the selection result after a new addition. No path suggestions or
+  echoes are sent. Add an offline `--check-destinations` deployment check.
+- **Access change** — Missing or empty `OPERATOR_USER_IDS` now grants operator
+  access to all allowed users. Set `none` to retain read-only access or provide
+  an explicit subset of the allowlist.
+- Distinguish added, duplicate, rejected and unconfirmed torrent requests.
+  Include a private status snapshot for the new torrent and preserve the
+  confirmation if the status read fails.
+- Check the configured registry tag on Compose redeploys. Support local builds
+  with `BOT_PULL_POLICY=never`.
 - Build a self-contained Python 3.12 image with locked runtime dependencies, an
   explicit virtual environment entry point and offline tests before tagging.
 - Add a local Compose project and read-only Transmission connection check.
@@ -17,7 +35,7 @@
 - Bind removal to a one-time confirmation and always keep downloaded files.
 - Use authenticated HTTP on trusted private networks by default. Support
   optional verified HTTPS with a custom CA and no protocol fallback.
-- Keep credentials in owner-only files, validate RPC requests and reject
+- Validate owner-only credential files and RPC requests. Reject
   redirects and oversized responses.
 - Run with a read-only filesystem, dropped capabilities, no published ports,
   bounded resources and console logs without arguments or service credentials.

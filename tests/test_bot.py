@@ -8,9 +8,10 @@ import threading
 import unittest
 from copy import deepcopy
 from dataclasses import replace
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
-from typing import TypedDict
+from typing import ClassVar, TypedDict
 from unittest.mock import AsyncMock, Mock, patch
 
 from interactions import SlashCommand, Snowflake
@@ -26,8 +27,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from main import main
 from utils.access import Access
 from utils.bot import PrivateContext, TorrentBot
-from utils.env import Settings, configuration, read_secret
-from utils.rpc import MAX_RESPONSE, SESSION, connect, permitted, resolve_private
+from utils.destinations import MAX_MOUNT_INPUT, Destinations
+from utils.env import ConfigurationError, Settings, configuration, read_secret
+from utils.rpc import (
+    ADD_STATUS_FIELDS,
+    MAX_RESPONSE,
+    SESSION,
+    connect,
+    permitted,
+    resolve_private,
+)
 
 GUILD = 123456789012345678
 HASH = "a" * 40
@@ -46,6 +55,160 @@ SETTINGS = Settings(
 
 
 class SecretTests(unittest.TestCase):
+    env: ClassVar[dict[str, str]] = {
+        "SERVER_ID": str(GUILD),
+        "ALLOWED_CHANNEL_ID": "2",
+        "ALLOWED_ROLE_ID": "3",
+        "ALLOWED_USER_IDS": "4",
+        "DISCORD_TOKEN": "dummy-token",
+        "TRANSMISSION_USERNAME": "dummy-user",
+        "TRANSMISSION_PASSWORD": " dummy$pass #42 ",
+    }
+
+    def isolated_config(self) -> Path:
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch("utils.env.ROOT", root))
+        self.enterContext(patch("main.ROOT", root))
+        self.enterContext(patch("main.setup_logging"))
+        return root
+
+    def test_minimal_environment_starts_bot_without_files(self):
+        self.isolated_config()
+        with (
+            patch.dict(
+                os.environ, self.env | {"UNRELATED_KEY": "unrelated"}, clear=True
+            ),
+            patch.object(sys, "argv", ["main.py"]),
+            patch("main.TorrentBot") as bot,
+            patch("main.connect") as connection,
+        ):
+            self.assertNotIn("UNRELATED_KEY", configuration())
+            main()
+            connection.assert_not_called()
+            bot.return_value.start.assert_called_once_with(token="dummy-token")
+            (settings,) = bot.call_args.args
+            self.assertEqual(
+                (settings.host, settings.protocol, settings.port),
+                ("transmission", "http", 9091),
+            )
+            self.assertEqual(settings.username, "dummy-user")
+            self.assertEqual(settings.password, self.env["TRANSMISSION_PASSWORD"])
+            self.assertEqual(settings.users, settings.operators)
+            self.assertNotIn("dummy", repr(settings))
+
+    def test_source_dotenv_literals_and_environment_precedence(self):
+        root = self.isolated_config()
+        (root / ".env").write_text(
+            "\n".join(f"{key}='{value}'" for key, value in self.env.items()),
+            encoding="utf-8",
+        )
+        with patch.dict(os.environ, {"TRANSMISSION_USERNAME": "override"}, clear=True):
+            values = configuration()
+            settings = Settings.from_env(values, root / "secrets")
+            self.assertEqual(settings.username, "override")
+            self.assertEqual(settings.password, self.env["TRANSMISSION_PASSWORD"])
+            self.assertEqual(values["DISCORD_TOKEN"], "dummy-token")
+            self.assertNotIn("DISCORD_TOKEN", configuration(include_token=False))
+
+    def test_missing_and_invalid_credentials_fail_without_logging_values(self):
+        root = self.isolated_config()
+        for key in ("DISCORD_TOKEN", "TRANSMISSION_USERNAME", "TRANSMISSION_PASSWORD"):
+            for value in (None, "", "   ", "dummy\nprivate", "x" * 4097, "é" * 2049):
+                env = self.env.copy()
+                if value is None:
+                    del env[key]
+                else:
+                    env[key] = value
+                with (
+                    self.subTest(key=key, missing=value is None),
+                    patch.dict(os.environ, env, clear=True),
+                    patch.object(sys, "argv", ["main.py", "--check-config"]),
+                    patch.object(sys, "stderr", StringIO()) as errors,
+                    patch("main.TorrentBot") as bot,
+                    self.assertRaises(SystemExit) as failure,
+                ):
+                    main()
+                self.assertEqual(failure.exception.code, 2)
+                bot.assert_not_called()
+                self.assertIn(key, errors.getvalue())
+                self.assertNotIn("dummy", errors.getvalue())
+                self.assertNotIn("private", errors.getvalue())
+        with self.assertRaises(ConfigurationError):
+            Settings.from_env(self.env | {"TRANSMISSION_USERNAME": "a:b"}, root)
+
+    def test_setup_errors_identify_the_setting_without_its_value(self):
+        self.isolated_config()
+        for key in (
+            "SERVER_ID",
+            "ALLOWED_USER_IDS",
+            "TRANSMISSION_HOST",
+            "DEFAULT_DOWNLOAD_DIR",
+        ):
+            with (
+                self.subTest(key=key),
+                patch.dict(os.environ, self.env | {key: "private/value"}, clear=True),
+                patch.object(sys, "argv", ["main.py", "--check-config"]),
+                patch.object(sys, "stderr", StringIO()) as errors,
+                self.assertRaises(SystemExit),
+            ):
+                main()
+            self.assertIn(key, errors.getvalue())
+            self.assertNotIn("private/value", errors.getvalue())
+            self.assertNotIn("dummy", errors.getvalue())
+
+    def test_file_credentials_cannot_silently_downgrade(self):
+        root = self.isolated_config()
+        env = self.env | {"BOT_SECRETS_DIR": str(root)}
+        with patch.dict(os.environ, env, clear=True):
+            self.assertNotIn("DISCORD_TOKEN", configuration())
+            self.assertNotIn("TRANSMISSION_PASSWORD", configuration())
+        for key in ("DISCORD_TOKEN", "TRANSMISSION_USERNAME", "TRANSMISSION_PASSWORD"):
+            name = key.lower()
+            path = root / name
+            with self.assertRaises(ConfigurationError):
+                read_secret(root, name, env)
+            path.touch(mode=0o600)
+            with self.assertRaises(ConfigurationError):
+                read_secret(root, name, self.env)
+            path.write_bytes(b"file-only\n")
+            self.assertEqual(read_secret(root, name, self.env), "file-only")
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(sys, "argv", ["main.py"]),
+            patch("main.TorrentBot") as bot,
+        ):
+            main()
+            bot.return_value.start.assert_called_once_with(token="file-only")
+            (settings,) = bot.call_args.args
+            self.assertEqual(
+                (settings.username, settings.password), ("file-only", "file-only")
+            )
+
+    def test_offline_checks_require_only_their_own_credentials(self):
+        self.isolated_config()
+        env = self.env.copy()
+        del env["DISCORD_TOKEN"]
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(sys, "argv", ["main.py", "--check-transmission"]),
+            patch("main.connect") as connection,
+            patch("builtins.print") as output,
+        ):
+            main()
+            connection.assert_called_once()
+            output.assert_called_once_with("Transmission RPC OK")
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            patch.object(sys, "argv", ["main.py", "--check-config"]),
+            patch("main.connect") as connection,
+            patch("main.TorrentBot") as bot,
+            patch("builtins.print") as output,
+        ):
+            main()
+            connection.assert_not_called()
+            bot.assert_not_called()
+            output.assert_called_once_with("Local configuration OK")
+
     def test_secret_file_contents(self):
         with tempfile.TemporaryDirectory() as folder:
             directory = Path(folder)
@@ -56,7 +219,7 @@ class SecretTests(unittest.TestCase):
             for value in (b"", b"   ", b"one\ntwo", b"key\x00", b"x" * 4097, b"\xff"):
                 with self.subTest(length=len(value)), self.assertRaises(ValueError):
                     path.write_bytes(value)
-                    read_secret(directory, path.name)
+                    read_secret(directory, path.name, self.env)
 
     @unittest.skipUnless(os.name == "posix", "Linux container file permissions")
     def test_owner_only_regular_files(self):
@@ -67,7 +230,7 @@ class SecretTests(unittest.TestCase):
             for mode in (0o440, 0o404, 0o644):
                 path.chmod(mode)
                 with self.subTest(mode=mode), self.assertRaises(ValueError):
-                    read_secret(directory, path.name)
+                    read_secret(directory, path.name, self.env)
             path.chmod(0o400)
             self.assertEqual(read_secret(directory, path.name), "example-token")
             with patch("os.geteuid", return_value=-1), self.assertRaises(ValueError):
@@ -97,7 +260,7 @@ class ConfigTests(unittest.TestCase):
         self.enterContext(
             patch(
                 "utils.env.read_secret",
-                side_effect=lambda _, name: (
+                side_effect=lambda _, name, env: (
                     "user" if name.endswith("username") else "private-password"
                 ),
             )
@@ -107,11 +270,136 @@ class ConfigTests(unittest.TestCase):
         settings = Settings.from_env(self.env, Path("secrets"))
         self.assertEqual(settings, SETTINGS)
         self.assertNotIn("private-password", repr(settings))
-        self.assertFalse(
-            Settings.from_env(
-                self.env | {"OPERATOR_USER_IDS": ""}, Path("secrets")
-            ).operators
+
+    def test_operator_default_and_explicit_restrictions(self):
+        del self.env["OPERATOR_USER_IDS"]
+        for value, expected in (
+            (None, {4, 5, 6}),
+            ("", {4, 5, 6}),
+            ("  ", {4, 5, 6}),
+            ("4, 6", {4, 6}),
+            ("none", set()),
+        ):
+            with self.subTest(value=value):
+                env = self.env.copy()
+                if value is not None:
+                    env["OPERATOR_USER_IDS"] = value
+                settings = Settings.from_env(env, Path("secrets"))
+                self.assertEqual(settings.operators, expected)
+                access = Access(settings)
+                for actor in (4, 5, 6, 7):
+                    for command in ("help", "list", "add", "pause", "resume", "remove"):
+                        ctx = SimpleNamespace(
+                            guild_id=GUILD,
+                            channel_id=2,
+                            verified_member=True,
+                            author_id=actor,
+                            invoke_target=f"torrents {command}",
+                        )
+                        allowed = actor in (
+                            settings.users if command in {"help", "list"} else expected
+                        )
+                        self.assertEqual(access.authorize(ctx, command), allowed)
+
+    def test_configuration_with_operator_variable_omitted(self):
+        del self.env["OPERATOR_USER_IDS"]
+        with (
+            patch.dict(os.environ, self.env, clear=True),
+            patch.object(Path, "is_file", return_value=False),
+        ):
+            settings = Settings.from_env(configuration(), Path("secrets"))
+        self.assertEqual(settings.operators, settings.users)
+
+    def test_only_exact_logical_download_directories_are_configurable(self):
+        env = self.env | {
+            "ALLOWED_DOWNLOAD_DIRS": "/movies, /media/TV Series,/downloads",
+            "DEFAULT_DOWNLOAD_DIR": "/downloads",
+        }
+        with (
+            patch.dict(os.environ, env, clear=True),
+            patch.object(Path, "is_file", return_value=False),
+        ):
+            settings = Settings.from_env(configuration(), Path("secrets"))
+        self.assertEqual(settings.destinations.default, "/downloads")
+        self.assertEqual(
+            settings.destinations.allowed, {"/movies", "/media/TV Series", "/downloads"}
         )
+        self.assertNotIn("/movies", repr(settings.destinations))
+        for value in (
+            "/",
+            "movies",
+            "/movies/",
+            "//movies",
+            "/movies//tv",
+            "/./movies",
+            "/movies/../etc",
+            r"/movies\dir",
+            "/movies%2Fetc",
+            "/movies\x00",
+            "/movies\n/other",
+            "/movies,",
+            "/movies,/movies",
+            "/host:/movies",
+            "/" + "x" * 255,
+            ",".join(f"/dir{i}" for i in range(65)),
+        ):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                Settings.from_env(
+                    self.env | {"ALLOWED_DOWNLOAD_DIRS": value}, Path("secrets")
+                )
+        with self.assertRaises(ValueError):
+            Settings.from_env(
+                env | {"DEFAULT_DOWNLOAD_DIR": "/private"}, Path("secrets")
+            )
+
+    def test_mount_preflight_checks_writable_bind_and_volume_targets_privately(self):
+        env = {
+            "ALLOWED_DOWNLOAD_DIRS": "/movies,/media/TV Series",
+            "DEFAULT_DOWNLOAD_DIR": "/movies",
+        }
+        data = 'bind true "/movies"\nvolume true "/media/TV Series"\nbind false "/config"\n\n'
+        with (
+            patch("main.configuration", return_value=env),
+            patch.object(sys, "argv", ["main.py", "--check-destinations"]),
+            patch.object(sys, "stdin", StringIO(data)),
+            patch("main.read_secret") as secret,
+            patch("main.connect") as connection,
+            patch("main.TorrentBot") as bot,
+            patch("builtins.print") as output,
+        ):
+            main()
+            connection.assert_not_called()
+            bot.assert_not_called()
+            secret.assert_not_called()
+            output.assert_called_once_with("Download destinations OK")
+
+    def test_mount_preflight_rejects_missing_read_only_and_invalid_data(self):
+        for snapshot in (
+            "",
+            'bind false "/movies"',
+            'tmpfs true "/movies"',
+            'bind true "/movies/sub"',
+            'bind true "/movies"\ninvalid',
+            'bind true {"Source":"/private"}',
+            'bind true "/movies"' + " " * MAX_MOUNT_INPUT,
+        ):
+            with (
+                self.subTest(snapshot=snapshot[:32]),
+                patch(
+                    "main.configuration",
+                    return_value={"ALLOWED_DOWNLOAD_DIRS": "/movies"},
+                ),
+                patch.object(sys, "argv", ["main.py", "--check-destinations"]),
+                patch.object(sys, "stdin", StringIO(snapshot)),
+                patch.object(sys, "stderr", StringIO()) as errors,
+                self.assertRaises(SystemExit) as failure,
+            ):
+                main()
+            self.assertNotEqual(failure.exception.code, 0)
+            self.assertNotIn("/movies", errors.getvalue())
+            self.assertNotIn("/private", errors.getvalue())
+        with self.assertRaises(ValueError):
+            Destinations().check_mounts(StringIO('bind true "/movies"'))
 
     def test_protocol_defaults(self):
         env = self.env | {"TRANSMISSION_PORT": ""}
@@ -130,6 +418,9 @@ class ConfigTests(unittest.TestCase):
             ("ALLOWED_USER_IDS", ""),
             ("ALLOWED_USER_IDS", "4,,5"),
             ("OPERATOR_USER_IDS", "7"),
+            ("OPERATOR_USER_IDS", "4,7"),
+            ("OPERATOR_USER_IDS", "4,,6"),
+            ("OPERATOR_USER_IDS", "none,4"),
             ("TRANSMISSION_PORT", "65536"),
             ("TRANSMISSION_PROTOCOL", "ftp"),
             ("TRANSMISSION_PROTOCOL", ""),
@@ -139,15 +430,6 @@ class ConfigTests(unittest.TestCase):
         ]:
             with self.subTest(key=key), self.assertRaises(ValueError):
                 Settings.from_env(self.env | {key: value}, Path("secrets"))
-
-    def test_no_secret_env_fallback(self):
-        with (
-            patch.dict(os.environ, {"DISCORD_TOKEN": "private-token"}),
-            patch.object(Path, "is_file", return_value=False),
-        ):
-            self.assertNotIn("DISCORD_TOKEN", configuration())
-            with self.assertRaises(ValueError):
-                read_secret(Path("missing"), "discord_token")
 
     def test_probe_does_not_read_discord_token_or_print_torrents(self):
         with (
@@ -259,6 +541,83 @@ class TransportTests(unittest.TestCase):
                 client.remove_torrent(HASH, delete_data=True)
             post.assert_called_once()
 
+    def test_rpc_rechecks_destinations_before_any_write(self):
+        policy = Destinations.from_env(
+            {
+                "ALLOWED_DOWNLOAD_DIRS": "/movies,/downloads",
+                "DEFAULT_DOWNLOAD_DIR": "/downloads",
+            }
+        )
+        settings = replace(SETTINGS, destinations=policy)
+        magnet = "magnet:?xt=urn:btih:" + HASH
+        args = {"filename": magnet, "download-dir": "/movies"}
+        self.assertTrue(permitted("add", "torrent-add", args, destinations=policy))
+        self.assertFalse(permitted("list", "torrent-add", args, destinations=policy))
+        session = reply(
+            200,
+            b'{"result":"success","arguments":{"version":"4.0.6","rpc-version":17}}',
+        )
+        with (
+            patch.object(HTTPSConnectionPool, "request", return_value=session) as post,
+            connect(settings, "add") as client,
+        ):
+            for extra in (
+                {},
+                {"download-dir": "/movies/sub"},
+                {"download-dir": "/etc"},
+                {"download-dir": ["/movies"]},
+                {"download_dir": "/movies"},
+                {"download-dir": "/movies", "cookies": "x"},
+                {
+                    "download-dir": "/movies",
+                    "filename": magnet + "&tr=udp://example.invalid",
+                },
+            ):
+                with self.subTest(extra=extra), self.assertRaises(TransmissionError):
+                    client._http_query(
+                        {
+                            "method": "torrent-add",
+                            "arguments": {"filename": magnet, **extra},
+                        }
+                    )
+            post.assert_called_once()
+
+    def test_add_only_reads_the_confirmed_torrent(self):
+        session = reply(
+            200,
+            b'{"result":"success","arguments":{"version":"4.0.6","rpc-version":17}}',
+        )
+        added = reply(
+            200,
+            json.dumps(
+                {
+                    "result": "success",
+                    "arguments": {"torrent-added": {"id": 12, "hashString": HASH}},
+                }
+            ).encode(),
+        )
+        magnet = f"magnet:?xt=urn:btih:{HASH}"
+        with (
+            patch.object(
+                HTTPSConnectionPool, "request", side_effect=[session, added]
+            ) as post,
+            connect(SETTINGS, "add") as client,
+        ):
+            with self.assertRaises(TransmissionError):
+                client.get_torrents(ids=[12], arguments=ADD_STATUS_FIELDS)
+            client.add_magnet(magnet)
+            with self.assertRaises(TransmissionError):
+                client.add_magnet(magnet)
+            invalid_selections: list[list[int | str] | None] = [None, [13], [12, 13]]
+            for ids in invalid_selections:
+                with self.assertRaises(TransmissionError):
+                    client.get_torrents(ids=ids, arguments=ADD_STATUS_FIELDS)
+            with self.assertRaises(TransmissionError):
+                client.get_torrents(
+                    ids=[12], arguments=ADD_STATUS_FIELDS | {"downloadDir"}
+                )
+            self.assertEqual(post.call_count, 2)
+
     def test_public_mixed_and_metadata_addresses_blocked(self):
         for ips in [
             [],
@@ -332,6 +691,12 @@ class InvalidContext(TypedDict, total=False):
 
 class CommandSyncTests(unittest.IsolatedAsyncioTestCase):
     async def test_startup_upgrades_an_existing_guild_command_and_reads_it_back(self):
+        await self.check_sync(missing_destination=True)
+
+    async def test_startup_upgrades_the_url_limit_independently(self):
+        await self.check_sync(missing_destination=False)
+
+    async def check_sync(self, *, missing_destination: bool):
         bot = TorrentBot(SETTINGS)
         bot._gather_callbacks()
         (remote,) = application_commands_to_dict(bot.interactions_by_scope, bot)[GUILD]
@@ -339,9 +704,12 @@ class CommandSyncTests(unittest.IsolatedAsyncioTestCase):
         remote.update(
             id="111", type=1, guild_id=str(GUILD), default_member_permissions="0"
         )
-        # Isolate the length change so a changed description cannot mask a sync bug.
+        # Isolate each option change so a new description cannot mask a sync bug.
         add = next(sub for sub in remote["options"] if sub["name"] == "add")
-        add["options"][0]["max_length"] = 60
+        if missing_destination:
+            add["options"].pop()
+        else:
+            add["options"][0]["max_length"] = 60
         read_back = asyncio.Event()
         writes = []
 
@@ -372,16 +740,47 @@ class CommandSyncTests(unittest.IsolatedAsyncioTestCase):
         (updated,) = writes
         self.assertEqual(updated["default_member_permissions"], "0")
         add = next(sub for sub in updated["options"] if sub["name"] == "add")
-        (url,) = add["options"]
+        url, destination = add["options"]
         self.assertEqual(url["name"], "url")
         self.assertEqual(url["type"], 3)
         self.assertTrue(url["required"])
         self.assertEqual(url["max_length"], 6000)
         self.assertIn("magnet", add["description"])
         self.assertIn("Base32", url["description"])
+        self.assertEqual(destination["name"], "destination")
+        self.assertEqual(destination["type"], 3)
+        self.assertEqual(destination["max_length"], 255)
+        self.assertFalse(destination.get("required"))
+        self.assertFalse(destination.get("choices"))
+        self.assertFalse(destination.get("autocomplete"))
         self.assertIn(
-            "Discord confirmed /torrents add url max_length=6000", str(logs.output)
+            "Discord confirmed /torrents add url max_length=6000 and optional destination",
+            str(logs.output),
         )
+
+    async def test_startup_rejects_exposed_or_incorrect_destinations(self):
+        bot = TorrentBot(SETTINGS)
+        (startup,) = bot.listeners["startup"]
+        (remote,) = application_commands_to_dict(bot.interactions_by_scope, bot)[GUILD]
+        remote["type"] = 1
+        add = next(sub for sub in remote["options"] if sub["name"] == "add")
+        for change in (
+            {"choices": [{"name": "/private", "value": "/private"}]},
+            {"autocomplete": True},
+            {"required": True},
+            {"max_length": 6000},
+            {"name": "another"},
+            {"type": 4},
+        ):
+            with (
+                self.subTest(change=change),
+                patch.dict(add["options"][1], change),
+                patch.object(bot, "get_remote_commands", return_value=[remote]),
+                self.assertLogs("transmission-discord-bot", level="ERROR") as logs,
+            ):
+                await startup()
+            self.assertIn("out of date", str(logs.output))
+            self.assertNotIn("/private", str(logs.output))
 
     async def test_startup_does_not_confirm_stale_or_unavailable_metadata(self):
         bot = TorrentBot(SETTINGS)
@@ -421,6 +820,12 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             "percentDone": 0.652,
         }
         self.torrents = [self.torrent]
+        self.add_response: dict[str, object] = {
+            "result": "success",
+            "arguments": {
+                "torrent-added": {"id": 12, "hashString": HASH, "name": HASH}
+            },
+        }
         self.calls = []
         self.post = Mock(side_effect=self.rpc)
 
@@ -428,18 +833,30 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         self.bot.access = Access(SETTINGS)
         self.enterContext(patch.object(HTTPSConnectionPool, "request", self.post))
 
+    def allow_destinations(self, default=""):
+        policy = Destinations.from_env(
+            {
+                "ALLOWED_DOWNLOAD_DIRS": "/movies,/media/TV Series,/downloads",
+                "DEFAULT_DOWNLOAD_DIR": default,
+            }
+        )
+        settings = replace(SETTINGS, destinations=policy)
+        self.enterContext(patch.object(self.bot, "settings", settings))
+        self.enterContext(patch.object(self.bot, "access", Access(settings)))
+
     def rpc(self, method, path, **kwargs):
         self.assertNotEqual(threading.current_thread(), threading.main_thread())
         self.assertEqual((method, path), ("POST", "/transmission/rpc"))
         query = json.loads(kwargs["body"])
         action = query["method"]
         self.calls.append((action, query["arguments"]))
+        if action == "torrent-add":
+            return reply(200, json.dumps(self.add_response).encode())
         selected = query["arguments"].get("ids")
         torrents = [t for t in self.torrents if selected is None or t["id"] in selected]
         result = {
             "session-get": {"version": "4.0.6", "rpc-version": 17},
             "torrent-get": {"torrents": torrents},
-            "torrent-add": {"torrent-added": self.torrent},
         }.get(action, {})
         return reply(
             200, json.dumps({"result": "success", "arguments": result}).encode()
@@ -596,9 +1013,24 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
                     [call.args[0] for call in lookup.call_args_list], [SETTINGS.host]
                 )
                 self.assertEqual(
-                    self.calls,
+                    self.calls[:2],
                     [("session-get", {}), ("torrent-add", {"filename": magnet})],
                 )
+                (read,) = self.calls[2:]
+                self.assertEqual(read[0], "torrent-get")
+                self.assertEqual(read[1]["ids"], [12])
+                self.assertCountEqual(
+                    read[1]["fields"],
+                    [
+                        "id",
+                        "hashString",
+                        "name",
+                        "status",
+                        "percentDone",
+                        "metadataPercentComplete",
+                    ],
+                )
+                self.assertEqual(result["title"], "Torrent added")
                 self.assertNotIn("private-key", str(result))
                 self.assertNotIn("test-value", str(result))
                 self.assertNotIn(HASH, str(result))
@@ -610,22 +1042,268 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(link), 6000)
         await self.invoke("add", url=link)
-        self.assertEqual(self.calls[-1], ("torrent-add", {"filename": magnet}))
+        self.assertEqual(self.calls[1], ("torrent-add", {"filename": magnet}))
         self.post.reset_mock()
         result = await self.invoke("add", url=link + "x")
         self.assertIn("6000", result["title"])
         self.post.assert_not_called()
 
+    async def test_known_destination_is_private_and_never_comes_from_a_magnet(self):
+        self.allow_destinations(default="/downloads")
+        magnet = "magnet:?xt=urn:btih:" + HASH
+        url = (
+            magnet
+            + "&download-dir=/downloads&destination=/movies&tr=https://example.invalid"
+        )
+        with self.assertNoLogs("transmission-discord-bot"):
+            help_embed = await self.invoke("help")
+            commands = application_commands_to_dict(
+                self.bot.interactions_by_scope, self.bot
+            )
+            for path in ("/movies", "/media/TV Series"):
+                self.calls.clear()
+                result = await self.invoke("add", url=url, destination=path)
+                self.assertEqual(
+                    self.calls[1],
+                    ("torrent-add", {"filename": magnet, "download-dir": path}),
+                )
+                self.assertEqual(
+                    [m for m, _ in self.calls],
+                    ["session-get", "torrent-add", "torrent-get"],
+                )
+                self.assertIn("65.2%", result["fields"][0]["value"])
+                self.assertIn("Requested destination", result["fields"][1]["value"])
+                for hidden in ("/movies", "/media/TV Series", "/downloads"):
+                    self.assertNotIn(hidden, str((result, commands, help_embed)))
+
+    async def test_unknown_destination_uses_only_the_configured_default(self):
+        self.allow_destinations(default="/downloads")
+        magnet = "magnet:?xt=urn:btih:" + HASH
+        for path in (
+            "/tmp",
+            "/srv/data/movies",
+            "/",
+            "movies",
+            "/Movies",
+            "/movies/",
+            "/movies/child",
+            "/movies/../downloads",
+            "/movies/.",
+            "/movies//",
+            "//movies",
+            "/movies%2F..",
+            r"\movies",
+            "/movies\x00",
+            "/movies\n",
+            " /movies",
+            "/movies ",
+            "https://example.invalid",
+            "/config",
+            "/watch",
+            "/mov\u0456es",
+            "/movie*",
+            "/movies,/downloads",
+            "/" + "a" * 255,
+        ):
+            self.calls.clear()
+            # Each independent case starts a new rate-limit window.
+            self.bot.access.recent.clear()
+            with self.subTest(path=path), self.assertNoLogs("transmission-discord-bot"):
+                result = await self.invoke(
+                    "add", url=magnet + "&download-dir=/movies", destination=path
+                )
+                self.assertEqual(
+                    self.calls[1],
+                    ("torrent-add", {"filename": magnet, "download-dir": "/downloads"}),
+                )
+                self.assertEqual(
+                    [m for m, _ in self.calls],
+                    ["session-get", "torrent-add", "torrent-get"],
+                )
+                self.assertEqual(result["title"], "Torrent added")
+                self.assertIn("default destination", result["fields"][1]["value"])
+                self.assertNotIn(path, str(result))
+                self.assertNotIn("/downloads", str(result))
+        self.calls.clear()
+        result = await self.invoke("add", url=HASH)
+        self.assertEqual(self.calls[1][1]["download-dir"], "/downloads")
+        self.assertEqual(len(result["fields"]), 1)
+
+    async def test_unknown_destination_falls_back_to_transmission_without_override(
+        self,
+    ):
+        for configured in (False, True):
+            if configured:
+                self.allow_destinations()
+            self.calls.clear()
+            result = await self.invoke(
+                "add", url=HASH, destination="/tmp" if configured else "/movies"
+            )
+            self.assertEqual(
+                self.calls[1],
+                ("torrent-add", {"filename": "magnet:?xt=urn:btih:" + HASH}),
+            )
+            self.assertIn("default destination", result["fields"][1]["value"])
+
+    async def test_destination_checks_do_not_disclose_matches_without_a_new_add(self):
+        self.allow_destinations()
+        for path in ("/movies", "/guess"):
+            with self.assertLogs("transmission-discord-bot", level="WARNING") as logs:
+                for actor in (5, 999):
+                    self.assertEqual(
+                        await self.invoke(
+                            "add", url=HASH, destination=path, actor=actor
+                        ),
+                        "Access denied.",
+                    )
+            invalid = await self.invoke("add", url="invalid", destination=path)
+            self.assertNotIn(path, str((invalid, logs.output)))
+            self.assertNotIn("destination", str(invalid).lower())
+        self.post.assert_not_called()
+        for outcome in (
+            {"result": "success", "arguments": {"torrent-duplicate": self.torrent}},
+            {"result": "no permission for /movies or /guess", "arguments": {}},
+        ):
+            self.add_response.update(outcome)
+            known = await self.invoke("add", url=HASH, destination="/movies")
+            unknown = await self.invoke("add", url=HASH, destination="/guess")
+            self.assertEqual(known, unknown)
+            self.assertNotIn("destination", str(known).lower())
+            self.assertNotIn("/movies", str(known))
+            self.assertNotIn("/guess", str(unknown))
+
+    async def test_status_failure_keeps_private_destination_notice(self):
+        self.allow_destinations()
+        self.torrents = []
+        with patch("extensions.add.sleep"):
+            result = await self.invoke("add", url=HASH, destination="/movies")
+        self.assertIn("Status unavailable", result["description"])
+        self.assertIn("Requested destination", result["fields"][0]["value"])
+        self.assertNotIn("/movies", str(result))
+        self.assertEqual([m for m, _ in self.calls].count("torrent-add"), 1)
+
     async def test_add_does_not_echo_input_on_failure(self):
-        self.post.side_effect = ReadTimeoutError(Mock(), None, "private-key")
+        self.allow_destinations()
+        self.post.side_effect = ReadTimeoutError(Mock(), None, "private-key /movies")
         with self.assertLogs("transmission-discord-bot", level="ERROR") as logs:
             response = await self.invoke(
                 "add",
                 url=f"magnet:?xt=urn:btih:{HASH}&tr=https://tracker.invalid/private-key",
+                destination="/movies",
             )
         self.assertIn("timed out", response["title"])
         self.assertNotIn("private-key", str(logs.output) + str(response))
+        self.assertNotIn("/movies", str(logs.output) + str(response))
+        self.assertNotIn("destination", str(response).lower())
         self.assertNotIn(HASH, str(logs.output) + str(response))
+
+    async def test_add_includes_only_its_own_list_field(self):
+        self.torrent["name"] = "Example.iso @everyone [link](https://test.invalid)"
+        self.torrents.append(dict(self.torrent, id=22, name="Unrelated"))
+        result = await self.invoke("add", url=HASH)
+        listing = await self.invoke("list")
+        self.assertEqual(result["fields"], listing["fields"][:1])
+        (field,) = result["fields"]
+        self.assertIn("ID: 12", field["name"])
+        self.assertIn("downloading", field["value"])
+        self.assertIn("65.2%", field["value"])
+        for excluded in ("@", "https://", "Unrelated", HASH):
+            self.assertNotIn(excluded, str(result))
+
+    async def test_add_duplicate_does_not_fetch_or_retry(self):
+        self.add_response["arguments"] = {"torrent-duplicate": self.torrent}
+        result = await self.invoke("add", url=HASH)
+        self.assertEqual(result["title"], "Torrent 12 already present")
+        self.assertEqual(
+            [method for method, _ in self.calls], ["session-get", "torrent-add"]
+        )
+
+    async def test_add_rejected_and_unconfirmed_are_distinct(self):
+        self.add_response = {"result": "failure private-key", "arguments": {}}
+        result = await self.invoke("add", url=HASH)
+        self.assertEqual(result["title"], "Transmission rejected the torrent")
+        self.assertNotIn("private-key", str(result))
+        with self.assertLogs("transmission-discord-bot", level="ERROR") as logs:
+            for arguments in (
+                {},
+                {"torrent-added": None},
+                {"torrent-added": self.torrent, "torrent-duplicate": self.torrent},
+                {"torrent-added": dict(self.torrent, id=True)},
+                {"torrent-added": dict(self.torrent, id=-1)},
+                {"torrent-added": dict(self.torrent, hashString="b" * 40)},
+            ):
+                self.add_response = {"result": "success", "arguments": arguments}
+                result = await self.invoke("add", url=HASH)
+                self.assertIn("Could not confirm", result["title"])
+                self.assertNotIn(HASH, str(result))
+        self.assertNotIn(HASH, str(logs.output))
+        self.assertNotIn("torrent-get", [method for method, _ in self.calls])
+
+    async def test_add_waits_for_metadata_without_repeating_the_add(self):
+        self.torrent.update(name=HASH, metadataPercentComplete=0)
+
+        def metadata_ready(seconds):
+            self.assertNotEqual(threading.current_thread(), threading.main_thread())
+            self.torrent.update(name="Ready.iso", metadataPercentComplete=1)
+
+        with patch("extensions.add.sleep", side_effect=metadata_ready) as wait:
+            result = await self.invoke("add", url=HASH)
+        wait.assert_called_once_with(1)
+        self.assertIn("Ready", result["fields"][0]["value"])
+        self.assertNotIn(HASH, str(result))
+        self.assertEqual(
+            [method for method, _ in self.calls],
+            ["session-get", "torrent-add", "torrent-get", "torrent-get"],
+        )
+
+    async def test_add_pending_metadata_has_a_bounded_wait(self):
+        self.torrent.update(name=HASH, metadataPercentComplete=0, percentDone=0)
+        with patch("extensions.add.sleep") as wait:
+            result = await self.invoke("add", url=HASH)
+        self.assertEqual(wait.call_count, 2)
+        self.assertEqual(result["title"], "Torrent added")
+        self.assertIn("Metadata pending", result["footer"]["text"])
+        self.assertIn("0.0%", result["fields"][0]["value"])
+        self.assertNotIn(HASH, str(result))
+        self.assertEqual([method for method, _ in self.calls].count("torrent-add"), 1)
+
+    async def test_add_status_failure_keeps_confirmation_and_hides_other_torrents(self):
+        for torrents in (
+            [],
+            [dict(self.torrent, hashString="b" * 40, name="Unrelated")],
+            [dict(self.torrent, status=99)],
+            [dict(self.torrent, percentDone=4)],
+        ):
+            self.calls.clear()
+            self.torrents = torrents
+            with patch("extensions.add.sleep"), patch("extensions.add.logger"):
+                result = await self.invoke("add", url=HASH)
+            self.assertEqual(result["title"], "Torrent added")
+            self.assertIn("ID 12", result["description"])
+            self.assertIn("Status unavailable", result["description"])
+            self.assertNotIn("Unrelated", str(result))
+            self.assertFalse(result.get("fields"))
+            self.assertEqual(
+                [method for method, _ in self.calls].count("torrent-add"), 1
+            )
+
+    async def test_add_status_timeout_never_retries_the_write(self):
+        def timeout(method, path, **kwargs):
+            response = self.rpc(method, path, **kwargs)
+            if self.calls[-1][0] == "torrent-get":
+                raise ReadTimeoutError(Mock(), None, "private-key")
+            return response
+
+        self.post.side_effect = timeout
+        with self.assertLogs("transmission-discord-bot", level="WARNING") as logs:
+            result = await self.invoke("add", url=HASH)
+        self.assertEqual(result["title"], "Torrent added")
+        self.assertIn("Status unavailable", result["description"])
+        self.assertNotIn("private-key", str(result) + str(logs.output))
+        self.assertEqual(
+            [method for method, _ in self.calls],
+            ["session-get", "torrent-add", "torrent-get"],
+        )
 
     async def test_invalid_options(self):
         for url in (
@@ -644,7 +1322,7 @@ class CommandTests(unittest.IsolatedAsyncioTestCase):
             result = await self.invoke("add", url=url)
             self.assertIn("Use 40 hex digits", result["title"])
             self.assertNotIn(url, str(result))
-        await self.invoke("add", url=HASH, destination="/tmp")
+        await self.invoke("add", url=HASH, download_dir="/tmp")
         await self.invoke("remove", id=12, delete_data=True, confirm="DELETE")
         for value in (True, 0, -1, "all", 2**31):
             await self.invoke("pause", id=value)

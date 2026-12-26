@@ -13,6 +13,7 @@ from interactions import (
 )
 from transmission_rpc import (
     Client,
+    Status,
     Torrent,
     TransmissionError,
     TransmissionTimeoutError,
@@ -20,7 +21,17 @@ from transmission_rpc import (
 
 from utils.bot import PrivateContext
 from utils.logging import logger
-from utils.rpc import HASH, RPC_ERRORS, connect
+from utils.rpc import HASH, RPC_ERRORS, PrivateClient, connect
+
+ICONS = {
+    Status.DOWNLOADING: "⬇️",
+    Status.SEEDING: "⬆️",
+    Status.STOPPED: "⏸️",
+    Status.CHECKING: "🔍",
+    Status.DOWNLOAD_PENDING: "⏳",
+    Status.SEED_PENDING: "⏳",
+    Status.CHECK_PENDING: "⏳",
+}
 
 
 def warning(message: str) -> Embed:
@@ -76,6 +87,18 @@ def safe_name(name: str) -> str:
     return " ".join(text.split()) or "Unnamed"
 
 
+def add_torrent_field(embed: Embed, torrent: Torrent) -> None:
+    status = torrent.status
+    name = safe_name(torrent.name)
+    if not torrent.name.strip() or HASH.fullmatch(torrent.name):
+        name = "Waiting for metadata"
+    embed.add_field(
+        name=f"{ICONS[status]} ID: {int(torrent.id)}",
+        value=f"**Name:** {name}\n**Status:** {status.value}\n**Progress:** {torrent.progress:.1f}%",
+        inline=False,
+    )
+
+
 def find_torrent(client: Client, torrent_id: int) -> Torrent | None:
     torrents = client.get_torrents(ids=[torrent_id], arguments=["name", "status"])
     if len(torrents) != 1 or torrents[0].id != torrent_id:
@@ -86,7 +109,9 @@ def find_torrent(client: Client, torrent_id: int) -> Torrent | None:
     return torrent
 
 
-async def run_rpc(ctx: PrivateContext, operation: Callable[[Client], Embed]) -> Embed:
+async def run_rpc(
+    ctx: PrivateContext, operation: Callable[[PrivateClient], Embed]
+) -> Embed:
     settings = ctx.client.settings
     access = ctx.client.access
     command = access.active.get(ctx.author_id)
@@ -101,6 +126,13 @@ async def run_rpc(ctx: PrivateContext, operation: Callable[[Client], Embed]) -> 
         return await asyncio.to_thread(execute)
     except RPC_ERRORS as exc:
         logger.error("RPC operation failed (%s)", type(exc).__name__)
+        if command == "add":
+            message = (
+                "Add request timed out."
+                if isinstance(exc, TransmissionTimeoutError)
+                else "Could not confirm the addition."
+            )
+            return warning(f"{message} Check /torrents list before retrying.")
         if isinstance(exc, TransmissionTimeoutError):
             return warning(
                 "Request timed out. Check the torrent state before retrying."
