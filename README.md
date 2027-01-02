@@ -50,8 +50,6 @@ services:
       - TRANSMISSION_PROTOCOL=${TRANSMISSION_PROTOCOL:-http}
       - TRANSMISSION_PORT=${TRANSMISSION_PORT:-} # 9091 HTTP, 443 HTTPS
       - OPERATOR_USER_IDS=${OPERATOR_USER_IDS:-} # empty grants all allowed users write access
-      - ALLOWED_DOWNLOAD_DIRS=${ALLOWED_DOWNLOAD_DIRS:-}
-      - DEFAULT_DOWNLOAD_DIR=${DEFAULT_DOWNLOAD_DIR:-}
 
       # Private CA for HTTPS only. Uncomment the next three lines and set the host path.
       # - TRANSMISSION_CA_FILE=/run/rpc-ca.crt
@@ -117,8 +115,7 @@ deployment settings.
 | `TRANSMISSION_USERNAME` | Transmission RPC username |
 | `TRANSMISSION_PASSWORD` | Transmission RPC password |
 
-<details>
-<summary>Copy the eight names for a bulk entry field</summary>
+**Copy the eight names for a bulk entry field**
 
 ```dotenv
 BOT_IMAGE=
@@ -130,8 +127,6 @@ DISCORD_TOKEN=
 TRANSMISSION_USERNAME=
 TRANSMISSION_PASSWORD=
 ```
-
-</details>
 
 Keep credentials out of the YAML and version control. Enter raw values in
 individual editor fields. In a Compose `.env`, single-quote credentials as in
@@ -147,8 +142,6 @@ template](#optional-docker-secrets) and omit the last three variables.
 | `TRANSMISSION_PROTOCOL` | `http` | Use `https` for [verified TLS](#private-networking-and-optional-tls) |
 | `TRANSMISSION_PORT` | Automatic | 9091 over HTTP or 443 over HTTPS. Set a number for a different port. |
 | `OPERATOR_USER_IDS` | All allowed users | Use a subset of `ALLOWED_USER_IDS` for selected operators or `none` for read-only mode. |
-| `ALLOWED_DOWNLOAD_DIRS` | Empty | Comma-separated [writable mount targets](#optional-download-destinations) inside Transmission, e.g. `/downloads,/movies`. Empty disables custom destinations. |
-| `DEFAULT_DOWNLOAD_DIR` | Transmission default | Optional fallback from the allowed targets |
 | `BOT_PULL_POLICY` | `always` | Check the registry on redeploy. Use `never` for a local build. |
 
 You can also change the [resource and log defaults](#resource-and-log-defaults)
@@ -208,7 +201,7 @@ private tracker URLs, passwords or sensitive torrent names to Discord.
 | --- | --- | --- |
 | `/torrents help` | Reader | Show the caller's available commands |
 | `/torrents list [page]` | Reader | Ten torrents per page with sanitized names, state and progress |
-| `/torrents add url:<magnet-or-hash> [destination:<path>]` | Operator | Add a public magnet or v1 hex hash to an approved destination or the default |
+| `/torrents add url:<magnet-or-hash> [destination:<path>]` | Operator | Use a [path inside Transmission](#optional-download-destinations) or its default download folder |
 | `/torrents pause id:<id>` | Operator | Stop a single torrent |
 | `/torrents resume id:<id>` | Operator | Start a stopped torrent |
 | `/torrents remove id:<id>` | Operator | Request a private confirmation code |
@@ -253,50 +246,39 @@ message with the existing ID. If the add request times out, check
 
 ### Optional download destinations
 
-For a Transmission mapping such as `/srv/media/films:/movies`, use the
-container target `/movies`. Keep host paths, configuration, watch directories
-and secret mounts out of the list. Only include dedicated download directories
-that Transmission can write to. For example, with two writable mounts, set
-these values in the stack environment or private `.env`.
-
-```dotenv
-ALLOWED_DOWNLOAD_DIRS=/downloads,/movies
-DEFAULT_DOWNLOAD_DIR=/downloads
-```
-
-Before deploying, run this check on the Docker host with the updated image
-already pulled or built. Replace `transmission` with the Transmission container
-name and `bot` with the bot service name.
-
-```sh
-docker inspect --type container --format '{{range .Mounts}}{{.Type}} {{.RW}} {{println (json .Destination)}}{{end}}' transmission |
-  docker compose run --rm --no-deps --pull never -T bot --check-destinations
-```
-
-Expect `Download destinations OK`. The [Docker mount data](https://docs.docker.com/engine/storage/bind-mounts/#use-a-bind-mount)
-includes the target and read/write flag. The command filters out host paths
-and checks every configured target against writable bind mounts or volumes.
-Check the Transmission process's filesystem permissions separately. Repeat
-after changes to mounts or settings and recreate the bot. The running bot
-relies on the configured list. Transmission RPC cannot enumerate Docker mounts,
-and the bot needs neither access to the Docker socket nor any download volumes.
+Use the absolute path visible to **Transmission**. For a mapping such as
+`/srv/media/films:/movies`, enter `destination:/movies`. The same syntax works
+for a subdirectory. You can use it immediately, without adding any volumes,
+path lists or environment variables to the bot.
 
 ```text
-/torrents add url:0123456789abcdef0123456789abcdef01234567 destination:/movies
+/torrents add url:0123456789abcdef0123456789abcdef01234567 destination:/custom
 ```
 
-Use an exact, case-sensitive target. The list supports up to 64 absolute paths
-of up to 255 characters each. Use letters, digits, underscores, hyphens and
-internal spaces or dots in each component. Subdirectories require a separate
-mount and list entry. Unknown or omitted paths select the configured fallback.
-If it is empty, the bot omits `download-dir` so Transmission uses its own default.
-An invalid list or a fallback outside that list prevents startup.
+- Omit `destination` to use Transmission's default download folder.
+- Enter up to 255 characters. Each component accepts letters, digits,
+  underscores, hyphens and internal spaces or dots. The bot trims outer spaces
+  and a trailing slash. It preserves case and sends the path as `download-dir`.
+- For a malformed path, the bot omits `download-dir` and privately reports that
+  it requested the default. Relative paths, the root directory, empty components,
+  `.`, `..`, backslashes, escape sequences and control characters are invalid.
 
-The command has no choices or autocomplete. Discord receives the value you type.
-Only after a successful new addition with a supplied destination does the
-operator get a private message indicating whether the request matched or the
-fallback was selected. It never echoes paths. The bot checks the allowlist again
-before sending RPC and never probes user-supplied paths. Duplicates stay in place.
+After a new addition with a custom path, the bot compares the requested
+directory with [`downloadDir` in the status response](https://github.com/transmission/transmission/blob/4.0.6/docs/rpc-spec.md#33-torrent-accessor-torrent-get)
+for the same torrent. The private reply says whether the setting matches,
+differs or could not be confirmed. It never echoes either path. Discord
+receives the input. Duplicate torrents stay in place.
+
+**A match confirms the setting only.** The bot never probes filesystems or
+Docker mounts. [Transmission can accept a new path](https://github.com/transmission/transmission/blob/4.0.6/libtransmission/rpcimpl.cc#L1500-L1518)
+and [create directories or encounter a write error](https://github.com/transmission/transmission/blob/4.0.6/libtransmission/torrent-files.cc#L160-L171).
+A valid but nonexistent path has no guaranteed fallback. Check Transmission
+for the actual download outcome.
+
+**Upgrading from a bot with a directory allowlist** — Old directory settings
+are ignored. Operators can now request any syntactically valid path inside
+Transmission. Restrict operator access and the daemon's write permissions,
+especially for configuration, secrets and watch folders.
 
 ### Tracker policy
 

@@ -15,8 +15,8 @@ class Help(Extension):
             commands.update(
                 add=(
                     "Paste a public magnet (v1 hex or Base32) or 40 hex digits in url. "
-                    "Never paste private tracker links. Optionally enter an exact "
-                    "Transmission path in destination. Unknown paths use the default."
+                    "Never paste private tracker links. Set destination to an absolute "
+                    "path inside Transmission or omit it to use its default folder."
                 ),
                 pause="Stop one torrent by ID.",
                 resume="Resume one stopped torrent by ID.",

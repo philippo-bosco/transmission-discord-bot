@@ -21,7 +21,7 @@ from urllib3 import HTTPConnectionPool, HTTPSConnectionPool, Timeout
 from urllib3.exceptions import HTTPError
 from urllib3.exceptions import TimeoutError as HTTPTimeout
 
-from utils.destinations import NO_DESTINATIONS, Destinations
+from utils.destinations import normalize_destination
 from utils.env import Settings
 from utils.logging import library_logger
 
@@ -62,6 +62,13 @@ class AddResult:
     torrent_id: int
     info_hash: str
     duplicate: bool
+    requested_dir: str | None = None
+
+    @property
+    def status_fields(self) -> frozenset[str]:
+        if self.requested_dir is not None:
+            return ADD_STATUS_FIELDS | {"downloadDir"}
+        return ADD_STATUS_FIELDS
 
 
 def permitted(
@@ -70,7 +77,6 @@ def permitted(
     args: Mapping[str, object],
     *,
     addition: AddResult | None = None,
-    destinations: Destinations = NO_DESTINATIONS,
 ) -> bool:
     """Constrain the actual outgoing payload, even if an extension changes."""
     if command not in {"probe", "list", "add", *MUTATIONS}:
@@ -100,7 +106,7 @@ def permitted(
             return (
                 addition is not None
                 and not addition.duplicate
-                and fields == ADD_STATUS_FIELDS
+                and fields == addition.status_fields
                 and ids == [addition.torrent_id]
             )
         return command != "probe" and fields <= {
@@ -113,10 +119,9 @@ def permitted(
     if command == "add" and method == "torrent-add":
         value = args.get("filename")
         if "download-dir" in args:
-            if not destinations.accepts(args["download-dir"]):
+            path = args["download-dir"]
+            if not isinstance(path, str) or normalize_destination(path) != path:
                 return False
-        elif destinations.default is not None:
-            return False
         return (
             addition is None
             and set(args) <= {"filename", "download-dir"}
@@ -156,7 +161,6 @@ class PrivateClient(Client):
 
     def __init__(self, settings: Settings, pool: HTTPConnectionPool, command: str):
         self.command = command
-        self._destinations = settings.destinations
         self._addition: AddResult | None = None
         self.pool = pool
         self.deadline = time.monotonic() + 25
@@ -212,7 +216,9 @@ class PrivateClient(Client):
             or MAGNET_PREFIX + info_hash.lower() != magnet.lower()
         ):
             raise TransmissionError("Invalid torrent identity")
-        self._addition = AddResult(torrent_id, info_hash.lower(), duplicate)
+        self._addition = AddResult(
+            torrent_id, info_hash.lower(), duplicate, download_dir
+        )
         return self._addition
 
     def get_added_torrent(self) -> Torrent | None:
@@ -221,7 +227,7 @@ class PrivateClient(Client):
         if result is None or result.duplicate:
             raise TransmissionError("No new torrent")
         torrents = self.get_torrents(
-            ids=[result.torrent_id], arguments=ADD_STATUS_FIELDS
+            ids=[result.torrent_id], arguments=result.status_fields
         )
         if not torrents:
             return None
@@ -250,7 +256,6 @@ class PrivateClient(Client):
             query["method"],
             query["arguments"],
             addition=self._addition,
-            destinations=self._destinations,
         ):
             raise TransmissionError("Disallowed RPC operation")
         # transmission-rpc 7.0.13 transport hook. Only retry a session challenge.

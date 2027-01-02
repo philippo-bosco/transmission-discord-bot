@@ -8,10 +8,11 @@
 - For file credentials use `compose.secrets.yaml` on its own. CI checks the
   README example and both templates. Keep the existing project name when
   upgrading. Build local images with `docker build` before deploying.
-- Restore optional `destination` for `/torrents add`. Allow exact configured
-  Transmission mount targets and fall back to a safe default. Only the operator
-  receives the selection result after a new addition. No path suggestions or
-  echoes are sent. Add an offline `--check-destinations` deployment check.
+- Forward the optional `/torrents add` destination directly to Transmission
+  after validating its syntax. Remove the bot's path list, default directory
+  setting and Docker mount check. Omitted or malformed paths use Transmission's
+  default. Report the directory match privately after a new addition without
+  displaying paths. Transmission controls directory creation and write access.
 - **Access change** — Missing or empty `OPERATOR_USER_IDS` now grants operator
   access to all allowed users. Set `none` to retain read-only access or provide
   an explicit subset of the allowlist.

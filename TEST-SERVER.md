@@ -149,32 +149,23 @@ impediscono l'avvio.
 
 ### Destinazioni di download facoltative
 
-Per abilitare `destination`, scegli le sole directory di download già montate
-in scrittura nel container di Transmission. Con un volume come
-`/srv/media/film:/movies` il valore da usare è `/movies`. Lascia fuori le
-directory di configurazione, i segreti e la cartella di importazione dei torrent.
-Per esempio, se sono montate sia `/movies` sia `/downloads`, imposta nel bot
-queste due variabili.
+Usa direttamente la directory visibile **dentro Transmission**. Se il volume è
+`/srv/media/film:/movies`, scrivi `destination:/movies` oppure una sottocartella
+come `destination:/movies/Documentari`. Senza `destination`, Transmission usa
+la propria cartella predefinita. Il bot non richiede volumi o accesso a Docker.
 
-```dotenv
-ALLOWED_DOWNLOAD_DIRS=/downloads,/movies
-DEFAULT_DOWNLOAD_DIR=/downloads
-```
+**Migrazione** — Puoi rimuovere `ALLOWED_DOWNLOAD_DIRS` e `DEFAULT_DOWNLOAD_DIR`
+dal servizio del bot e dalle variabili dello stack. La nuova versione le ignora.
+Configura la cartella predefinita in Transmission. Ogni operatore può indicare
+un percorso assoluto valido per sintassi. Limita quindi gli operatori e i permessi
+di scrittura del processo Transmission, in particolare su configurazione,
+segreti e cartelle di importazione.
 
-Entrambi i template leggono queste variabili direttamente dalle impostazioni
-dello stack, dalla shell o da `.env`. Non montare nel bot i volumi di
-Transmission o il socket Docker.
-
-- La lista accetta al massimo 64 percorsi assoluti distinti di 255 caratteri
-  ciascuno. Nei nomi puoi usare lettere, numeri, trattini e trattini bassi.
-  Spazi e punti sono ammessi solo all'interno di un nome.
-- Un valore assente o sconosciuto di `destination` seleziona `DEFAULT_DOWNLOAD_DIR`.
-  Se lo lasci vuoto, vale la directory predefinita di Transmission. Verifica
-  anche che questa sia sicura e scrivibile. Una lista vuota disattiva le
-  destinazioni personalizzate.
-- Una lista malformata o un valore esplicito di `DEFAULT_DOWNLOAD_DIR` esterno
-  alla lista blocca l'avvio. Dopo ogni modifica ripeti il controllo dei mount
-  al punto 5 e ricrea il bot.
+Il bot accetta fino a 255 caratteri, conserva le maiuscole e rimuove gli spazi
+esterni e una barra finale. Nei nomi puoi usare lettere, numeri, trattini,
+trattini bassi e, all'interno, spazi e punti. Se il formato è errato, il bot
+omette `download-dir` e chiede a Transmission di usare la propria destinazione
+predefinita. Il bot non verifica l'esistenza della cartella.
 
 ## 4. Configurazioni facoltative
 
@@ -274,26 +265,6 @@ docker compose run --rm --no-deps --pull never bot --check-transmission
 - `--check-transmission` legge la sessione e gli identificativi dei torrent
   (ID e hash) senza stamparli né accedere a Discord. Deve stampare `Transmission RPC OK`.
 
-### Verifica delle destinazioni sul server
-
-Se hai impostato `ALLOWED_DOWNLOAD_DIRS`, esegui anche questo controllo prima
-del deploy. Usa il nome del **container** di Transmission nel primo comando e
-il nome del **servizio** del bot nel secondo. Se Transmission condivide la
-rete di un altro container, i volumi da verificare restano quelli di Transmission.
-
-```sh
-docker inspect --type container --format '{{range .Mounts}}{{.Type}} {{.RW}} {{println (json .Destination)}}{{end}}' transmission |
-  docker compose run --rm --no-deps --pull never -T bot --check-destinations
-```
-
-Prosegui se vedi `Download destinations OK`. Il [filtro di Docker](https://docs.docker.com/engine/cli/formatting/)
-passa solo tipo, flag di scrittura e destinazione interna di ciascun mount.
-Il controllo locale fallisce se anche un solo percorso autorizzato manca,
-è di sola lettura o non corrisponde esattamente a un bind mount o volume.
-Verifica a parte i permessi di scrittura dell'utente di Transmission.
-Il bot in esecuzione usa la lista configurata. L'API RPC di Transmission non
-espone i mount Docker, quindi ripeti il controllo quando cambiano.
-
 Se un controllo fallisce, verifica proprietario e permessi dei file, DNS,
 protocollo, porta, autenticazione e, per HTTPS, certificato e proxy.
 Il bot rifiuta indirizzi pubblici, reindirizzamenti e certificati non attendibili.
@@ -340,8 +311,7 @@ Se hai già installato una versione precedente, scarica o
 ricostruisci l'immagine aggiornata come al punto 5. Ricrea il solo bot con
 `docker compose up -d --no-deps --no-build --force-recreate bot`.
 Un semplice riavvio del vecchio container conserva il vecchio codice.
-`ALLOWED_DOWNLOAD_DIRS` e `DEFAULT_DOWNLOAD_DIR` sono facoltative. Verifica
-i permessi di `OPERATOR_USER_IDS` come indicato al punto 3.
+Verifica i permessi di `OPERATOR_USER_IDS` come indicato al punto 3.
 
 1. Controlla `docker compose logs --since=2m bot`. All'avvio il bot sincronizza
    i comandi sul server configurato e rilegge la definizione da Discord.
@@ -366,24 +336,31 @@ Per una prova reale usa da operatore un magnet pubblico di test con un solo
 è 6000 caratteri. Verifica in Transmission l'info hash e la destinazione
 predefinita. Il bot scarta il nome, i tracker, le sorgenti e gli altri
 parametri, compresa l'eventuale componente v2 di un magnet ibrido. I magnet
-solo v2, gli hash v1 duplicati, gli URL HTTP(S) e i percorsi locali vengono
-rifiutati. Se mancano fonti di peer, il recupero dei metadati può fermarsi.
+solo v2, gli hash v1 duplicati, gli URL HTTP(S) e i percorsi locali nel campo
+`url` vengono rifiutati. Se mancano fonti di peer, il recupero dei metadati può fermarsi.
 
-Per provare `destination`, usa torrent pubblici diversi e controlla la
-destinazione finale nell'interfaccia di Transmission. Con la configurazione
-di esempio del punto 3 prova questi casi.
+Per provare `destination`, usa torrent pubblici diversi e confronta le
+risposte con la destinazione nelle proprietà del torrent in Transmission.
+Sostituisci `/movies` con una directory di download del tuo server.
 
-| Valore del campo | Destinazione finale | Risposta privata dopo l'aggiunta |
+| Campo in Discord | Parametro RPC inviato | Risposta privata dopo l'aggiunta |
 | --- | --- | --- |
-| `/movies` | `/movies` | Destinazione richiesta selezionata |
-| `/Movies`, `/movies/`, `/movies/altro` o percorso sconosciuto | `/downloads` | Destinazione sconosciuta, usata la predefinita |
-| Omesso | `/downloads` | Conferma consueta |
+| `destination:/movies` o `destination:/movies/` | `download-dir=/movies` | Esito del confronto con la directory registrata |
+| `destination:/movies/Documentari` | `download-dir=/movies/Documentari` | Esito del confronto anche per la sottocartella |
+| `destination:../movies` | Omesso | Formato non valido, richiesta la predefinita |
+| Omesso | Omesso | Conferma consueta, senza indicazioni sul percorso |
 
-Il campo libero non propone percorsi. Solo l'operatore che ha inviato il
-comando riceve l'avviso, senza percorsi. Il bot non invia la stringa errata a
-Transmission. Un duplicato resta dov'è e non consente di verificare ipotesi
-sulla lista. Discord riceve comunque il testo inserito, quindi evita di
-digitare percorsi dell'host o dati riservati.
+Il bot legge [`downloadDir`](https://github.com/transmission/transmission/blob/4.0.6/docs/rpc-spec.md#33-torrent-accessor-torrent-get)
+nello stato del solo torrent appena aggiunto. L'avviso indica se la directory
+registrata corrisponde alla richiesta, è diversa o non è confermabile.
+Il campo non propone percorsi e l'avviso non li ripete. Discord riceve il
+testo digitato. I duplicati restano nella destinazione originale.
+
+**Una corrispondenza conferma la configurazione del torrent.** Una cartella
+inesistente ma valida per sintassi può essere [accettata da Transmission](https://github.com/transmission/transmission/blob/4.0.6/libtransmission/rpcimpl.cc#L1500-L1518).
+Il demone può [crearla o segnalare un errore in scrittura](https://github.com/transmission/transmission/blob/4.0.6/libtransmission/torrent-files.cc#L160-L171).
+Non è garantito il ripiego automatico sulla directory predefinita. Per
+richiedere quest'ultima con certezza, ometti `destination`.
 
 Verifica questi esiti nella risposta privata.
 
@@ -413,7 +390,7 @@ dell'immagine non può modificare il file YAML sull'host.
 
 Attendi che il workflow di pubblicazione sia riuscito. Per seguire il branch
 usa `:codex-test`, per le release stabili `:latest`. Un tag di versione
-rimane su quella versione. Se hai modificato volumi o destinazioni, scarica
+rimane su quella versione. Se hai modificato la configurazione RPC, scarica
 l'immagine e ripeti il controllo del punto 5 prima di avviare il bot.
 Esegui dalla cartella dello stack i comandi seguenti,
 sostituendo `bot` con il nome del servizio se diverso.

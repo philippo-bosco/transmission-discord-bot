@@ -84,24 +84,3 @@ jobs:
           done
           unset DISCORD_TOKEN TRANSMISSION_USERNAME TRANSMISSION_PASSWORD
           docker compose -f compose.secrets.yaml run --rm --no-deps bot --check-config
-      - name: Check destinations against real Docker mount metadata
-        run: |
-          set -o pipefail
-          mkdir "$RUNNER_TEMP/movies" "$RUNNER_TEMP/readonly"
-          fixture=$(docker create --network=none --volume /downloads \
-            --mount type=bind,source="$RUNNER_TEMP/movies",target=/movies \
-            --mount type=bind,source="$RUNNER_TEMP/readonly",target=/readonly,readonly transmission-discord-bot:ci)
-          trap 'docker rm -v "$fixture" >/dev/null' EXIT
-          export ALLOWED_DOWNLOAD_DIRS=/downloads,/movies DEFAULT_DOWNLOAD_DIR=/downloads
-          mounts='{{range .Mounts}}{{.Type}} {{.RW}} {{println (json .Destination)}}{{end}}'
-          docker inspect --type container --format "$mounts" "$fixture" |
-            docker compose run --rm --no-deps -T bot --check-destinations
-          for target in /readonly /missing /movies/subdir; do
-            export ALLOWED_DOWNLOAD_DIRS="/downloads,$target"
-            if docker inspect --type container --format "$mounts" "$fixture" |
-              docker compose run --rm --no-deps -T bot --check-destinations; then
-              exit 1
-            else
-              test "$?" -eq 2
-            fi
-          done

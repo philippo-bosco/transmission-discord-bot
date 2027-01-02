@@ -1,9 +1,7 @@
 import argparse
-import sys
 from pathlib import Path
 
 from utils.bot import TorrentBot
-from utils.destinations import Destinations
 from utils.env import ROOT, ConfigurationError, Settings, configuration, read_secret
 from utils.logging import setup_logging
 from utils.rpc import RPC_ERRORS, connect
@@ -19,11 +17,6 @@ def main():
         help="Validate access settings and credentials offline",
     )
     checks.add_argument(
-        "--check-destinations",
-        action="store_true",
-        help="Verify configured destinations against filtered Docker mount data on stdin",
-    )
-    checks.add_argument(
         "--check-transmission",
         action="store_true",
         help="Test authenticated RPC without Discord",
@@ -34,17 +27,6 @@ def main():
             Settings(1, 2, 3, frozenset(), frozenset(), "localhost", 9091, "", "")
         )
         print("Loaded commands:", ", ".join(sorted(bot.interactions_by_scope[1])))
-        return
-    if args.check_destinations:
-        try:
-            Destinations.from_env(configuration(include_token=False)).check_mounts(
-                sys.stdin
-            )
-        except (ValueError, OSError, RecursionError):
-            parser.error(
-                "Check the download allowlist and writable Transmission mounts."
-            )
-        print("Download destinations OK")
         return
 
     setup_logging()

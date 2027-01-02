@@ -3,7 +3,7 @@ from time import sleep
 from interactions import CommandType, Embed, Extension, OptionType, listen, slash_option
 
 from utils.bot import PrivateContext
-from utils.destinations import MAX_DESTINATION_LENGTH
+from utils.destinations import MAX_DESTINATION_LENGTH, normalize_destination
 from utils.logging import logger
 from utils.magnet import MAX_URL_LENGTH, normalize_magnet
 from utils.rpc import (
@@ -16,6 +16,9 @@ from utils.rpc import (
 from utils.torrent_utils import add_torrent_field, run_rpc, torrent_command, warning
 
 STATUS_RETRIES = 2
+DESTINATION_DESCRIPTION = (
+    "Absolute path inside Transmission. Leave empty to use its default download folder."
+)
 
 
 def valid_options(options: list[dict[str, object]]) -> bool:
@@ -28,6 +31,7 @@ def valid_options(options: list[dict[str, object]]) -> bool:
         and url.get("required") is True
         and url.get("max_length") == MAX_URL_LENGTH
         and destination.get("name") == "destination"
+        and destination.get("description") == DESTINATION_DESCRIPTION
         and destination.get("type") == OptionType.STRING
         and not destination.get("required")
         and destination.get("max_length") == MAX_DESTINATION_LENGTH
@@ -36,8 +40,26 @@ def valid_options(options: list[dict[str, object]]) -> bool:
     )
 
 
-def added_embed(client: PrivateClient, result: AddResult) -> Embed:
+def destination_notice(requested: str | None, reported: object) -> str:
+    if requested is None:
+        return "Invalid path format. Requested Transmission's default destination."
+    # downloadDir reports the setting only. The daemon controls write access.
+    if (
+        not isinstance(reported, str)
+        or not reported.startswith("/")
+        or not reported.isprintable()
+    ):
+        return "Destination sent. Transmission did not confirm the selected directory."
+    if reported.rstrip("/") == requested:
+        return "Transmission reports the requested destination."
+    return "Transmission reports a different destination."
+
+
+def added_embed(
+    client: PrivateClient, result: AddResult, *, destination_supplied: bool
+) -> Embed:
     embed = Embed(title="Torrent added", color=0x2ECC71)
+    reported_dir = None
     # This runs in run_rpc's worker thread. Retry only the read while the
     # daemon discovers the magnet's metadata, never the mutation.
     try:
@@ -55,15 +77,23 @@ def added_embed(client: PrivateClient, result: AddResult) -> Embed:
             if pending and attempt < STATUS_RETRIES:
                 continue
             add_torrent_field(embed, torrent)
+            reported_dir = torrent.get("downloadDir")
             if pending:
                 embed.set_footer(text="Metadata pending. Refresh with /torrents list.")
-            return embed
+            break
     except RPC_ERRORS as exc:
         logger.warning("Added torrent status unavailable (%s)", type(exc).__name__)
 
-    embed.description = (
-        f"Torrent ID {result.torrent_id}. Status unavailable. Check /torrents list."
-    )
+    if not embed.fields:
+        embed.description = (
+            f"Torrent ID {result.torrent_id}. Status unavailable. Check /torrents list."
+        )
+    if destination_supplied:
+        embed.add_field(
+            name="Destination",
+            value=destination_notice(result.requested_dir, reported_dir),
+            inline=False,
+        )
     return embed
 
 
@@ -111,7 +141,7 @@ class Add(Extension):
     )
     @slash_option(
         name="destination",
-        description="Exact download path inside Transmission. Unknown paths use the default destination.",
+        description=DESTINATION_DESCRIPTION,
         opt_type=OptionType.STRING,
         required=False,
         max_length=MAX_DESTINATION_LENGTH,
@@ -124,9 +154,7 @@ class Add(Extension):
                 f"Maximum {MAX_URL_LENGTH} characters."
             )
 
-        policy = ctx.client.settings.destinations
-        recognized = policy.accepts(destination)
-        download_dir = destination if recognized else policy.default
+        download_dir = normalize_destination(destination)
 
         def add_torrent(client: PrivateClient):
             try:
@@ -139,18 +167,8 @@ class Add(Extension):
                     description="No new torrent was added.",
                     color=0xF1C40F,
                 )
-            embed = added_embed(client, result)
-            # Only a successful new addition can reveal whether a guess matched.
-            if destination is not None:
-                embed.add_field(
-                    name="Destination",
-                    value=(
-                        "Requested destination selected."
-                        if recognized
-                        else "Destination not recognized. Using the default destination."
-                    ),
-                    inline=False,
-                )
-            return embed
+            return added_embed(
+                client, result, destination_supplied=destination is not None
+            )
 
         return await run_rpc(ctx, add_torrent)

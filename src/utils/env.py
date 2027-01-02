@@ -8,8 +8,6 @@ from typing import Literal
 
 from dotenv import dotenv_values
 
-from utils.destinations import NO_DESTINATIONS, Destinations
-
 ROOT = Path(__file__).resolve().parents[2]
 MAX_USERS = 128
 HOST = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
@@ -30,8 +28,6 @@ def configuration(*, include_token: bool = True) -> dict[str, str]:
         "ALLOWED_ROLE_ID",
         "ALLOWED_USER_IDS",
         "OPERATOR_USER_IDS",
-        "ALLOWED_DOWNLOAD_DIRS",
-        "DEFAULT_DOWNLOAD_DIR",
         "TRANSMISSION_HOST",
         "TRANSMISSION_PROTOCOL",
         "TRANSMISSION_PORT",
@@ -118,7 +114,6 @@ class Settings:
     password: str = field(repr=False)
     ca_file: str | None = None
     protocol: Literal["http", "https"] = "http"
-    destinations: Destinations = NO_DESTINATIONS
 
     @classmethod
     def from_env(cls, env: Mapping[str, str], directory: Path):
@@ -161,12 +156,6 @@ class Settings:
         username = read_secret(directory, "transmission_username", env)
         if ":" in username:
             raise ConfigurationError("Invalid TRANSMISSION_USERNAME.")
-        try:
-            destinations = Destinations.from_env(env)
-        except ValueError:
-            raise ConfigurationError(
-                "Check ALLOWED_DOWNLOAD_DIRS and DEFAULT_DOWNLOAD_DIR."
-            ) from None
         return cls(
             server,
             channel,
@@ -179,5 +168,4 @@ class Settings:
             read_secret(directory, "transmission_password", env),
             ca_file,
             protocol,
-            destinations,
         )
